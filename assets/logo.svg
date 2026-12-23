@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="ccg-edge-ac" x1="64" y1="24" x2="28" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="ccg-edge-ag" x1="64" y1="24" x2="100" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="ccg-edge-cg" x1="28" y1="96" x2="100" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer subtle orchestration ring within 16..112 safe bounds -->
+  <circle cx="64" cy="68" r="40" stroke="#94A3B8" stroke-opacity="0.35" stroke-width="2.5" stroke-dasharray="6 6"/>
+
+  <!-- Triangle edges linking Lead (Opus/Carbon), Backend (Codex), Frontend (Gemini) -->
+  <path d="M64 28 L30 92" stroke="url(#ccg-edge-ac)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M64 28 L98 92" stroke="url(#ccg-edge-ag)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M30 92 L98 92" stroke="url(#ccg-edge-cg)" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Central hub badge -->
+  <circle cx="64" cy="68" r="11" fill="#0F172A" stroke="#E2E8F0" stroke-width="3"/>
+  <circle cx="64" cy="68" r="4.5" fill="#F8FAFC"/>
+
+  <!-- Top Node: Lead Architect (Opus 5.5 / Carbon failover) -->
+  <circle cx="64" cy="28" r="13" fill="#F59E0B" stroke="#0F172A" stroke-width="3"/>
+  <circle cx="64" cy="28" r="5" fill="#FEF3C7"/>
+
+  <!-- Bottom-Left Node: Backend & Cross-Review (Codex CLI) -->
+  <circle cx="30" cy="92" r="13" fill="#10B981" stroke="#0F172A" stroke-width="3"/>
+  <circle cx="30" cy="92" r="5" fill="#D1FAE5"/>
+
+  <!-- Bottom-Right Node: Frontend & Context (Gemini Subagent) -->
+  <circle cx="98" cy="92" r="13" fill="#38BDF8" stroke="#0F172A" stroke-width="3"/>
+  <circle cx="98" cy="92" r="5" fill="#E0F2FE"/>
+</svg>

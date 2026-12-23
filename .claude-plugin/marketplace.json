@@ -1,0 +1,18 @@
+{
+  "name": "ccg-workflow",
+  "owner": {
+    "name": "fortunate12138"
+  },
+  "metadata": {
+    "description": "Multi-harness /ccg workflow plugin for Antigravity, Claude Code, and Codex",
+    "version": "1.3.0"
+  },
+  "plugins": [
+    {
+      "name": "ccg-workflow",
+      "description": "Multi-model /ccg workflow with 3-tier lead failover, Codex backend & cross-review, Gemini frontend/offload, and disk checkpoints.",
+      "version": "1.3.0",
+      "source": "./"
+    }
+  ]
+}

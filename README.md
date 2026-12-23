@@ -1,0 +1,176 @@
+# `ccg-workflow` — 三端兼容（Antigravity / Claude Code / Codex）多模型协同工作流
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB.svg)](https://www.python.org/)
+
+**[简体中文](./README.md) | [English](./README.en.md)**
+
+`ccg-workflow` 是一套开箱即用的 **`/ccg`（C + C + G）多智能体协同开发与交叉审查工作流**，同一套核心技能与标准库 Runner 原生支持 **Antigravity**、**Claude Code** 与 **OpenAI Codex** 三大宿主环境：
+
+- **主控架构与规划（Lead Architect）**：深入探索代码库，编写带精确接口契约与**严格互斥文件归属表**的 `.ccg/plan.md`，并通过 `grill-me` 门禁与用户对齐关键决策；
+- **并行实现与额度自动降级（Failover）**：外部 CLI 限流或额度耗尽（`exit 42`）时自动生成接力提示词并切换下一级模型，全程不断流；
+- **跨模型交叉审查（Cross-Review）**：实现完成后强制执行独立 Diff 审计（Critical / Major / Minor 分级）与真实测试验证；
+- **磁盘级断点续跑（Checkpoints）**：所有阶段、子任务、会话 ID 与用户决策持久化在 `<workdir>/.ccg/`，随时输入 **`继续`** 或重跑 `/ccg` 即可无损恢复。
+
+---
+
+## 三端角色分工与自动降级拓扑
+
+| 宿主环境 | 主控架构与验收 (`architect_lead`) | 后端开发 (`backend`) | 交叉代码审查 (`review`) | 前端 UI 与长上下文 (`frontend_and_context`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Antigravity** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-review` → `reviewer-neon` Swarm | `gemini-4-carbon-high` → `gemini-4-hydrogen-high` |
+| **Claude Code** | `host`（Claude Code 宿主自身担任 Lead） | `codex-cli` → `gemini-api` → `host` | `codex-review` → `gemini-review` → `host` | `gemini-api`（生成草案+宿主落盘） → `host` |
+| **OpenAI Codex** | `claude-cli`（经 `claude-exec`） → `host`（Codex 自身） | `host`（Codex 宿主自身实现） | `claude-exec (read-only)` → `gemini-api` → `host` | `gemini-api`（生成草案+宿主落盘） → `host` |
+
+---
+
+## 环境要求（所有可选组件均支持优雅降级）
+
+- **必选**：
+  - **Python `>= 3.9`**（仅依赖 Python 标准库，**零第三方 `pip` 依赖**）
+  - **宿主环境（任选其一或同时安装）**：Antigravity / Claude Code (`2.1+`) / OpenAI Codex CLI (`0.16+`)
+- **可选增强组件（未安装、未登录或额度耗尽时均自动降级，绝不阻塞工作流）**：
+  - 本地 **Claude Code CLI**（`claude`，用于 Antigravity / Codex 宿主下的主控架构规划与只读交叉审查）
+  - 本地 **OpenAI Codex CLI**（`codex`，用于 Antigravity / Claude Code 宿主下的后端实现与 `codex-review`）
+  - 官方 **`gemini-api` CLI** + `GEMINI_API_KEY`（默认读取 `~/.config/gemini-api/env`，用于无 Cookie 的长上下文分析与独立 Diff 审查）
+  - **`gemini-web-bridge` MCP**（如 `Luckycat133/gemini-web-mcp` / `Walkoud/gemini-browser-mcp`，可选用于出任务书、Deep Research 与草案分流）
+
+---
+
+## 安装指南
+
+### 方式一：各宿主原生插件方式（推荐）
+
+| 宿主 | 原生安装命令 | 调用语法 |
+| :--- | :--- | :--- |
+| **Antigravity** | `git clone https://github.com/fortunate12138/ccg-workflow.git ~/.gemini/config/plugins/ccg-workflow`（升级：`git pull`） | `/ccg <需求>` |
+| **Claude Code** | 在 Claude Code 内执行：<br>`/plugin marketplace add fortunate12138/ccg-workflow`<br>`/plugin install ccg-workflow@ccg-workflow` | 插件市场安装使用 `/ccg-workflow:ccg <需求>`（个人技能脚本安装使用 `/ccg <需求>`） |
+| **OpenAI Codex** | 在终端执行：<br>`codex plugin marketplace add fortunate12138/ccg-workflow`<br>`codex plugin add ccg-workflow@ccg-workflow` | `$ccg-workflow:ccg <需求>` |
+
+### 方式二：跨平台安装脚本（`install.sh` / `install.ps1` / `install.py`）
+
+克隆仓库后，可使用内置安装器按需安装到任意一端或全部已安装宿主（会自动记录 `.ccg-install.json` 文件清单，支持完整性校验与干净卸载）：
+
+```bash
+git clone https://github.com/fortunate12138/ccg-workflow.git
+cd ccg-workflow
+
+# 1. 预览安装计划（零磁盘写入）
+bash install/install.sh --harness auto --dry-run
+
+# 2. 自动检测本机已存在的宿主（~/.gemini, ~/.claude, ~/.codex）并安装，同时写入常驻规则托管块
+bash install/install.sh --harness auto --write-rules
+
+# 3. 也可以指定单一宿主或全部三端（antigravity | claude-code | codex | all）
+bash install/install.sh --harness claude-code --write-rules
+bash install/install.sh --harness codex --write-rules
+# 若使用旧版 Codex 技能目录（~/.codex/skills/ccg）：
+python3 install/install.py install --harness codex --codex-skills-dir legacy --write-rules
+
+# 4. 查看安装状态与文件哈希校验
+python3 install/install.py status --harness all
+python3 install/install.py verify --harness all
+
+# 5. 干净卸载（仅删除清单内文件并移除 CLAUDE.md / AGENTS.md 中的托管块，绝不越界）
+bash install/install.sh uninstall --harness all
+```
+
+Windows PowerShell 用户可直接运行：
+
+```powershell
+.\install\install.ps1 --harness auto --write-rules
+.\install\install.ps1 uninstall --harness auto
+```
+
+---
+
+## 快速上手
+
+### 1. 在 Antigravity 或 Claude Code 中调用
+
+- **Antigravity / Claude Code（个人技能安装）**：
+  ```text
+  /ccg 帮我设计并实现用户鉴权与 RBAC 权限模块，前后端并行开发并完成交叉 Code Review
+  ```
+- **Claude Code（插件市场安装，使用带命名空间的命令）**：
+  ```text
+  /ccg-workflow:ccg 帮我设计并实现用户鉴权与 RBAC 权限模块，前后端并行开发并完成交叉 Code Review
+  ```
+
+### 2. 在 OpenAI Codex 中调用
+
+```text
+$ccg 帮我重构订单状态机模块，补齐边界单元测试并做一次严格交叉审查
+```
+*(若通过 Codex 插件市场安装，也可使用 `$ccg-workflow:ccg <需求>`。)*
+
+### 3. 断点续跑与运行中追加约束
+
+- **断点续跑**：会话中断、切换模型或额度恢复后，直接发送 **`继续`**（或再次执行 `/ccg` / `$ccg`），工作流会自动读取 `<workdir>/.ccg/workflow_state.json` 从当前阶段继续，已完成子任务不会重复执行。
+- **提前重试冷却中的 CLI**：默认限流冷却 30 分钟；若额度已恢复，可在命令或对话中指定重新尝试（底层对应 `--retry-claude` / `--retry-codex`）。
+- **环境诊断**：
+  ```bash
+  python3 skills/ccg/scripts/ccg_runner.py config
+  python3 skills/ccg/scripts/ccg_runner.py doctor
+  python3 skills/ccg/scripts/ccg_runner.py route --workdir /path/to/your/project
+  ```
+
+---
+
+## 配置概览
+
+所有配置项均可通过 `CCG_*` 环境变量按需调整（无需修改任何源码）：
+
+- **代理配置**：`CCG_PROXY="http://127.0.0.1:<port>"`（或设为 `off` 强制直连；未设置时自动读取 `~/.profile`，无硬编码端口）。
+- **模型覆盖**：`CCG_CLAUDE_CLI_MODEL`、`CCG_OPUS_MODEL`、`CCG_CARBON_MODEL`、`CCG_NEON_MODEL`、`CCG_CODEX_DEFAULT_MODEL`、`CCG_GEMINI_API_MODEL` 等。
+- **外部 Gemini 降级与可选安全策略**：
+  - `CCG_ALLOW_EXTERNAL_GEMINI`：控制是否允许路由或降级到外部 `gemini-api` CLI（默认未设置遵循 Phase 2 决议 `off`/`review_only`/`all`；可设 `0`/`off`/`false` 完全禁用、`review_only` 仅审查可用、`1`/`on`/`true`/`all` 全部允许）；
+  - `CCG_CODEX_ACCOUNT_GUARD=personal`（默认 `off`）：限制仅在个人 Codex 工作区下调用 Codex CLI；
+  - `CCG_CLAUDE_ISOLATION_GUARD=on`（默认 `off`，或单次传入 `--isolate-claude`）：启用 Claude CLI 基础设施信息（IP / SSH / 国内云标识）隔离分流。
+- **跨目录审计与可选沙箱包装器（Sandbox Wrapper）**：
+  - `claude-exec --add-dir <dir>`（可重复）：授权跨目录访问外部仓库/目录（在 `--sandbox read-only` 或 `CCG_CLAUDE_SANDBOX=mapped` 下保证只读挂载），按会话持久化并在 `--resume-session` 时自动复用；
+  - `CCG_CLAUDE_SANDBOX=off|mapped`（默认 `off` 对标准 `claude` 零改动；设为 `mapped` 时配合 `CCG_CLAUDE_SANDBOX_*` 适配自定义容器/bwrap 路径映射沙箱包装器，另有 `CCG_CLAUDE_PROBE_TIMEOUT_SCALE` 可调整 CLI 探测超时倍率）。
+
+完整环境变量表与默认值请查阅 **[`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)**（示例文件见 [`examples/ccg.env.example`](./examples/ccg.env.example)）。架构与三端差异详见 **[`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)** 与 **[`docs/HARNESSES.md`](./docs/HARNESSES.md)**。
+
+---
+
+## 核心退出码说明（`ccg_runner.py`）
+
+| 退出码 | 触发场景 | 自动处理机制 |
+| :---: | :--- | :--- |
+| `42` | 本地 Claude CLI 或 Codex CLI 触发限流、额度耗尽或处于冷却期 | 输出 `quota_exhausted: true`、`fallback_engine` 与 `fallback_prompt_file`，自动无缝切换至下一级降级引擎。 |
+| `43` | 子 CLI 输出 `<CCG_DECISION>` 请求用户确认架构/模糊需求 | 保存 `.ccg/decisions/pending.json` 并暂停提问；用户回答经 `decide` 记录后通过 `--resume-session` 原会话无损恢复。 |
+| `44` | 启用基础设施信息隔离 Guard（`CCG_CLAUDE_ISOLATION_GUARD=on` 或 `--isolate-claude`）命中规则，或同时传入互斥的 `--sanitized-consult` 与 `--add-dir` | 在启动 `claude` 前拦截，自动转交 Gemini 或非 Claude 宿主直接执行。 |
+
+---
+
+## 安全说明
+
+- **`bypassPermissions` 提示**：为避免无头子进程在后台因交互式权限弹窗挂死，`claude-exec --sandbox workspace-write` 默认向 Claude CLI 传递 `bypassPermissions`（只读审查 `--sandbox read-only` 使用 `plan` 模式）。仅建议在受信任的代码仓库中使用，或通过 `CCG_CLAUDE_WRITE_PERMISSION_MODE=acceptEdits` 收紧写权限。
+- **密钥与隐私保护**：切勿将 API Key、`.env`、`auth.json` 或业务仓库下的 `.ccg/` 状态目录提交至公开 Git 仓库。`route` 与 `doctor` 默认对账号邮箱进行掩码处理（`CCG_SHOW_EMAIL=0`），两个可选 Guard 默认均为 `off`。
+- 更多安全策略与漏洞上报方式请参阅 **[`SECURITY.md`](./SECURITY.md)**。
+
+---
+
+## 常见问题（FAQ）
+
+**1. Codex 或 Claude Code 中已经安装过另一个同名的 `ccg-workflow` 插件怎么办？**  
+安装器在 `--harness codex` 或 `--harness claude-code` 下会只读检测已有配置并给出 `warnings` 提示（不会擅自覆盖或删除你现有的插件）。若本机存在来自其他市场的同名 `ccg-workflow` 插件（技能名也是 `ccg`），建议先移除旧插件（如 `codex plugin remove ccg-workflow@<旧市场名>`），或仅保留插件安装与技能脚本安装中的一种，以免出现两个同名入口。
+
+**2. 未来模型升级或模型 ID 变更后需要改代码吗？**  
+不需要。所有内置模型名（如 `claude-opus-5-5-high`、`gemini-4-carbon-high`、`gpt-6.2-sol` 等）均只是默认值，直接导出对应的 `CCG_*_MODEL` 环境变量（或在 `~/.codex/config.toml` 中设置 `model`）即可全局替换，详见 [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)。
+
+**3. 在 Codex 宿主中运行时，为什么调用 `claude-exec` 或 `gemini-exec` 会报网络错误并回退？**  
+Codex 默认的 `workspace-write` 沙箱可能禁止出站网络访问，导致子进程无法连接外部 API。若希望在 Codex 内使用跨 CLI 架构规划或 `gemini-review` 交叉审查，请在启动 Codex 时开启沙箱网络权限（例如 `codex -c sandbox_workspace_write.network_access=true`）；若保持离线沙箱，工作流也会自动优雅退回由 Codex 宿主自身完成规划与审查。
+
+**4. Windows 系统支持情况如何？**  
+当前对 Windows 提供**实验性支持（Experimental）**：Python 标准库安装器（`install.ps1` / `install.py`，符号链接无权限时自动回退为文件复制）与核心工作流均可在 Windows 上运行（CI 包含 Windows 冒烟测试），但部分基于 POSIX `/proc` 与进程组信号的子进程树清理特性仅在 Linux / macOS 下完整生效。
+
+---
+
+## 贡献与开源协议
+
+欢迎提交 Issue 与 Pull Request！参与开发前请阅读 **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**（包含单元测试与推送前零泄露扫描说明）。版本变更记录见 **[`CHANGELOG.md`](./CHANGELOG.md)**。
+
+本项目基于 **[MIT License](./LICENSE)** 开源。

@@ -1,0 +1,12 @@
+.ccg/
+__pycache__/
+*.pyc
+.ccg-install.json
+*.bak-*
+.venv/
+venv/
+dist/
+build/
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,18 @@
+{
+  "name": "ccg-workflow",
+  "displayName": "CCG Workflow (/ccg Multi-Agent Workflow)",
+  "version": "1.3.0",
+  "description": "输入 /ccg 启动多模型协同工作流（兼容 Antigravity / Claude Code / Codex）：主控架构师三层自动降级（Claude Code CLI → Claude Opus → Gemini Carbon），后端与交叉审查默认 Codex CLI（自动降级 Gemini Neon），前端由 Gemini 并行协作，内置断点续跑与决策门禁。",
+  "author": {
+    "name": "fortunate12138",
+    "url": "https://github.com/fortunate12138"
+  },
+  "homepage": "https://github.com/fortunate12138/ccg-workflow",
+  "repository": "https://github.com/fortunate12138/ccg-workflow",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/ccg 分析并实现这个需求（前后端并行 + 交叉 Review）",
+    "/ccg 对当前未提交的代码修改做一次严格交叉 Code Review",
+    "/ccg 从上次断点继续完成未走完的工作流"
+  ]
+}
