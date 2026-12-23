@@ -1,7 +1,7 @@
 {
   "name": "ccg-workflow",
   "displayName": "CCG Workflow (/ccg Multi-Agent Workflow)",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "输入 /ccg 启动多模型协同工作流（兼容 Antigravity / Claude Code / Codex）：主控架构师三层自动降级（Claude Code CLI → Claude Opus → Gemini Carbon），后端与交叉审查默认 Codex CLI（自动降级 Gemini Neon），前端由 Gemini 并行协作，内置断点续跑与决策门禁。",
   "author": {
     "name": "fortunate12138",

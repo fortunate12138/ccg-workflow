@@ -14,6 +14,7 @@ import base64
 import codecs
 import datetime as dt
 from fnmatch import fnmatchcase
+import ipaddress
 import json
 import math
 import os
@@ -27,7 +28,7 @@ import threading
 import time
 import urllib.parse
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 
 def _version() -> str:
@@ -171,12 +172,1253 @@ CN_RESTRICTED_PATTERNS = (
     r"\b(?:cn-(?:beijing|shanghai|hangzhou|shenzhen|guangzhou|chengdu|chongqing|nanjing|qingdao|zhangjiakou|huhehaote|wulanchabu|hongkong|north-\d+|east-\d+|south-\d+|southwest-\d+)|ap-(?:beijing|shanghai|guangzhou|chengdu|chongqing|nanjing|hongkong))\b",
     # .cn domains
     r"\b[a-z0-9][a-z0-9-]{1,62}(?:\.[a-z0-9-]+)*\.cn\b",
-    # SSH / SCP remote host commands
-    r"\b(?:ssh|scp|sftp|rsync)\s+(?:-[A-Za-z0-9]+\s+)*(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9._-]+\b",
 )
 
 _IPV4_RE = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
 _LOOPBACK_OR_SPECIAL_IPS = {"127.0.0.1", "0.0.0.0", "255.255.255.255"}
+_LINE_CONT_RE = re.compile(r"\\\r?\n")
+_SSH_VALUE_FLAGS = frozenset("BbcDEeFIiJLlmOopQRSWw")
+_SFTP_VALUE_FLAGS = frozenset("BbcDFiJlLoPRsSX")
+_SCP_VALUE_FLAGS = frozenset("cDFiJlLoPSX")
+_RSYNC_SHORT_VALUE_FLAGS = frozenset("eBTf")
+_RSYNC_LONG_VALUE_FLAGS = frozenset({
+    "--rsh", "--exclude", "--include", "--exclude-from", "--include-from",
+    "--files-from", "--filter", "--backup-dir", "--suffix", "--temp-dir",
+    "--compare-dest", "--copy-dest", "--link-dest", "--chmod", "--chown",
+    "--usermap", "--groupmap", "--bwlimit", "--port", "--sockopts",
+    "--out-format", "--log-file", "--log-file-format", "--password-file",
+    "--rsync-path", "--address", "--timeout", "--contimeout", "--max-size",
+    "--min-size", "--modify-window", "--block-size", "--skip-compress",
+    "--iconv", "--checksum-choice", "--compress-choice", "--compress-level",
+    "--info", "--debug", "--outbuf", "--partial-dir",
+})
+_HOST_LITERAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+_VAR_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_BRACE_OP_CHARS = frozenset(":-+=?#%/[,^@")
+_BARE_IPV6_HEX_CHARS = frozenset("0123456789ABCDEFabcdef:.")
+_USER_PART_RE = re.compile(r"^[A-Za-z0-9._${}+@-]+(?: [A-Za-z0-9._${}+@-]+)*$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ISO_TS_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}$")
+_URL_AUTHORITY_END_RE = re.compile(r"[/?#]")
+_REDIR_SELF_RE = re.compile(r"^\d*(?:<&|>&)(?:-|\d+)$")
+_REDIR_TARGET_RE = re.compile(r"^(?:\d*(?:<<-|<<<|<<|>>|<>|<&|>&|<|>)|&>>|&>)$")
+_REMOTE_SCHEMES = ("rsync://", "scp://", "sftp://", "ssh://")
+_NON_REMOTE_URL_SCHEMES = frozenset({
+    "http", "https", "ftp", "ftps", "file", "mailto", "data",
+    "ws", "wss", "git", "svn", "s3", "gs", "az", "oci", "docker",
+})
+_SSH_WORD_RE = re.compile(r"\bssh\b", re.IGNORECASE)
+_REMOTE_CMD_HINTS = ("ssh", "sftp", "scp", "rsync")
+_SHELL_WRAPPER_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-C", "-p", "-h", "-r", "-t", "-U", "-D", "-T", "--user", "--group", "--prompt", "--host", "--role", "--type", "--chdir"}),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "sshpass": frozenset({"-p", "-f", "-d", "-P"}),
+    "doas": frozenset({"-u", "-C"}),
+    "runuser": frozenset({"-u", "-g", "-G", "-s", "-c", "--user", "--group", "--shell", "--command"}),
+    "command": frozenset(),
+    "exec": frozenset({"-a"}),
+    "nohup": frozenset(),
+    "time": frozenset({"-o", "-f", "--output", "--format"}),
+    "setsid": frozenset(),
+}
+_PLACEHOLDER_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-/:")
+_HTML_INLINE_TAGS = frozenset({"code", "pre", "kbd", "tt", "b", "i", "em", "strong", "span"})
+_FILTER_VALUE_FLAGS = frozenset({"--exclude", "--include", "--filter", "-f", "--exclude-from", "--include-from"})
+_PROMPT_PREFIXES = frozenset({"$", "%", "❯", "➜", "ps>"})
+_SECRET_ENV_HINTS = ("PASS", "SECRET", "TOKEN", "PWD", "CRED")
+_PASSTHROUGH_EXPANSIONS = frozenset({"$@", "$*", "${@}", "${*}"})
+_PROSE_CONJUNCTIONS = frozenset({"or", "and", "then", "vs", "to", "via", "or/and", "或", "或者", "和", "及", "与"})
+_SHELL_ESCAPE_METACHARS = frozenset(" \t'\"`;|&<>()#$")
+_EDGE_PUNCT = "\"',?!*_“”‘’«»—。，；：！？（）【】《》「」『』、"
+_CLAUSE_SEPS = frozenset("\n\r;|&()“”‘’«»")
+_EN_CONTRACTIONS = frozenset({"t", "s", "m", "d", "re", "ve", "ll"})
+
+
+def _clean_shell_token(tok: str) -> str:
+    s = tok.strip(_EDGE_PUNCT)
+    if "`" in s:
+        bts = s.count("`")
+        if bts == 2 and s.startswith("`") and s.endswith("`"):
+            s = s[1:-1].strip(_EDGE_PUNCT)
+        elif bts % 2 == 1:
+            left = 0
+            right = len(s)
+            if s.startswith("`") and not s.endswith("`"):
+                while left < right and s[left] == "`":
+                    left += 1
+            elif s.endswith("`") and not s.startswith("`"):
+                while right > left and s[right - 1] == "`":
+                    right -= 1
+            s = s[left:right].strip(_EDGE_PUNCT)
+    if "(" in s or ")" in s:
+        opens = s.count("(")
+        closes = s.count(")")
+        left = 0
+        right = len(s)
+        while closes > opens and right > left and s[right - 1] == ")":
+            right -= 1
+            closes -= 1
+        while opens > closes and left < right and s[left] == "(":
+            left += 1
+            opens -= 1
+        s = s[left:right].strip(_EDGE_PUNCT)
+        if len(s) >= 2 and s[0] == "(" and s[-1] == ")" and _scan_balanced_paren(s, 0) == len(s) - 1:
+            s = s[1:-1].strip(_EDGE_PUNCT)
+    if ("[" in s) != ("]" in s):
+        left = 0
+        right = len(s)
+        if "[" not in s:
+            while right > left and s[right - 1] == "]":
+                right -= 1
+        else:
+            while left < right and s[left] == "[":
+                left += 1
+        s = s[left:right].strip(_EDGE_PUNCT)
+    return s
+
+
+def _scan_balanced_paren(src: str, open_idx: int) -> int:
+    """Return index of matching ')' for '(' at open_idx, or len(src) if unclosed. Strict O(N)."""
+    n = len(src)
+    j = open_idx + 1
+    depth = 1
+    sub_q: str | None = None
+    while j < n and depth > 0:
+        sc = src[j]
+        if sub_q:
+            if sc == "\\" and sub_q == '"' and j + 1 < n:
+                j += 2
+                continue
+            if sc == sub_q:
+                sub_q = None
+        else:
+            if sc in ("'", '"', "`"):
+                sub_q = sc
+            elif sc == "(":
+                depth += 1
+            elif sc == ")":
+                depth -= 1
+                if depth == 0:
+                    return j
+        j += 1
+    return n
+
+
+def _scan_balanced_brace(src: str, open_idx: int) -> int:
+    """Return index of matching '}' for '{' at open_idx, or len(src) if unclosed. Strict O(N)."""
+    n = len(src)
+    j = open_idx + 1
+    depth = 1
+    while j < n and depth > 0:
+        sc = src[j]
+        if sc in "\r\n":
+            return n
+        if sc == "{":
+            depth += 1
+        elif sc == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return n
+
+
+def _build_brace_matches(src: str) -> dict[int, int]:
+    """Precompute matching '}' index for every '{' on the same line in strict O(N)."""
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    for idx, ch in enumerate(src):
+        if ch in "\r\n":
+            stack.clear()
+        elif ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            matches[stack.pop()] = idx
+    return matches
+
+
+def _is_english_apostrophe(src: str, quote_idx: int, prefix_word: str) -> bool:
+    """Return True only for English contractions/possessives like Don't / it's / you're (never -o'...' or -i'...')."""
+    if not prefix_word or not (prefix_word.isascii() and prefix_word.isalpha()):
+        return False
+    n = len(src)
+    j = quote_idx + 1
+    lim = min(n, j + 3)
+    while j < lim and src[j].isascii() and src[j].isalpha():
+        j += 1
+    suffix = src[quote_idx + 1:j].lower()
+    if suffix not in _EN_CONTRACTIONS:
+        return False
+    return j >= n or not (src[j].isascii() and src[j].isalnum())
+
+
+def _build_paren_matches(src: str) -> dict[int, int]:
+    """Precompute matching ')' index for '(' (including $(...) inside double quotes) in strict O(N)."""
+    matches: dict[int, int] = {}
+    stack: list[tuple[int, str | None]] = []
+    n = len(src)
+    i = 0
+    q: str | None = None
+    while i < n:
+        ch = src[i]
+        if q:
+            if ch == "\\" and q == '"' and i + 1 < n:
+                i += 2
+                continue
+            if q == '"' and ch == "$" and i + 1 < n and src[i + 1] == "(":
+                stack.append((i + 1, q))
+                q = None
+                i += 2
+                continue
+            if ch == q:
+                q = None
+        else:
+            if ch == "\\" and i + 1 < n and src[i + 1] in _SHELL_ESCAPE_METACHARS:
+                i += 2
+                continue
+            if ch in ("'", '"', "`"):
+                if ch == "'":
+                    w0 = i
+                    while w0 > 0 and src[w0 - 1].isascii() and src[w0 - 1].isalpha():
+                        w0 -= 1
+                    before_word_ok = w0 == 0 or src[w0 - 1].isspace() or src[w0 - 1] in _CLAUSE_SEPS
+                    if before_word_ok and _is_english_apostrophe(src, i, src[w0:i]):
+                        i += 1
+                        continue
+                if ch == "`" and src.startswith("```", i):
+                    while i < n and src[i] == "`":
+                        i += 1
+                    continue
+                q = ch
+            elif ch == "(":
+                stack.append((i, None))
+            elif ch == ")" and stack:
+                open_idx, outer_q = stack.pop()
+                matches[open_idx] = i
+                q = outer_q
+        i += 1
+    return matches
+
+
+def _redact_dynamic_exprs(text: str) -> str:
+    """Replace $(...), `...`, ${{...}}, and ${VAR<op>...} tails so secrets never enter triggers."""
+    if "$(" not in text and "${" not in text and "`" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "`":
+            end_bt = text.find("`", i + 1)
+            out.append("$(...)")
+            i = end_bt + 1 if end_bt != -1 else n
+            continue
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+            close_idx = _scan_balanced_paren(text, i + 1)
+            out.append("$(...)")
+            i = close_idx + 1 if close_idx < n else n
+            continue
+        if text.startswith("${{", i):
+            close_idx = _scan_balanced_brace(text, i + 1)
+            out.append("${{...}}")
+            i = close_idx + 1 if close_idx < n else n
+            continue
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "{":
+            close_idx = _scan_balanced_brace(text, i + 1)
+            j = i + 2
+            while j < close_idx and text[j] in _VAR_NAME_CHARS:
+                j += 1
+            var_name = text[i + 2:j]
+            out.append(f"${{{var_name}}}" if var_name else "${...}")
+            i = close_idx + 1 if close_idx < n else n
+            continue
+        start = i
+        i += 1
+        while i < n and text[i] not in "$`":
+            i += 1
+        out.append(text[start:i])
+    return "".join(out)
+
+
+def _normalize_dynamic_exprs(text: str) -> str | None:
+    """Validate and normalize $(...), `...`, ${{...}}, and ${VAR...} to '$_' in strict O(N); return None if malformed."""
+    if "$(" not in text and "${" not in text and "`" not in text:
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "`":
+            end_bt = text.find("`", i + 1)
+            if end_bt == -1 or end_bt == i + 1:
+                return None
+            out.append("$_")
+            i = end_bt + 1
+            continue
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "(":
+            close_idx = _scan_balanced_paren(text, i + 1)
+            if close_idx >= n or close_idx <= i + 2:
+                return None
+            out.append("$_")
+            i = close_idx + 1
+            continue
+        if text.startswith("${{", i):
+            close_idx = _scan_balanced_brace(text, i + 1)
+            if close_idx >= n or close_idx <= i + 3:
+                return None
+            out.append("$_")
+            i = close_idx + 1
+            continue
+        if text[i] == "$" and i + 1 < n and text[i + 1] == "{":
+            j = i + 2
+            if j >= n or text[j] not in _VAR_NAME_CHARS:
+                return None
+            while j < n and text[j] in _VAR_NAME_CHARS:
+                j += 1
+            if j >= n:
+                return None
+            if text[j] == "}":
+                out.append("$_")
+                i = j + 1
+                continue
+            if text[j] not in _BRACE_OP_CHARS:
+                return None
+            close_idx = _scan_balanced_brace(text, i + 1)
+            if close_idx >= n:
+                return None
+            out.append("$_")
+            i = close_idx + 1
+            continue
+        start = i
+        i += 1
+        while i < n and text[i] not in "$`":
+            i += 1
+        out.append(text[start:i])
+    return "".join(out)
+
+
+def _trim_trailing_non_ascii(tok: str) -> str:
+    """Trim trailing non-ASCII prose (e.g. 'deploy@prod执行检查') outside $(...) / ${...} in O(N)."""
+    n = len(tok)
+    i = 0
+    while i < n:
+        c = tok[i]
+        if c == "$" and i + 1 < n and tok[i + 1] == "(":
+            close_idx = _scan_balanced_paren(tok, i + 1)
+            i = close_idx + 1 if close_idx < n else n
+            continue
+        if c == "$" and i + 1 < n and tok[i + 1] == "{":
+            close_idx = _scan_balanced_brace(tok, i + 1)
+            i = close_idx + 1 if close_idx < n else n
+            continue
+        if ord(c) > 127:
+            return tok[:i]
+        i += 1
+    return tok
+
+
+def _cmd_basename(tok: str, allow_diff_prefix: bool = False, allow_custom_path: bool = False) -> str:
+    cleaned = _clean_shell_token(tok)
+    if not cleaned or cleaned.startswith("--"):
+        return ""
+    if allow_diff_prefix:
+        start = 0
+        end = len(cleaned)
+        while end - start > 1 and cleaned[start] in "@+-" and not (cleaned[start] == "-" and cleaned[start + 1] == "-"):
+            start += 1
+        if start:
+            cleaned = cleaned[start:]
+    if "/" in cleaned or "\\" in cleaned:
+        parent, _, base = cleaned.replace("\\", "/").rpartition("/")
+        base_l = base.lower()
+        is_exe = base_l.endswith(".exe")
+        if is_exe:
+            base_l = base_l[:-4]
+        if base_l not in _REMOTE_CMD_HINTS:
+            return ""
+        parent_l = parent.lower()
+        if (
+            allow_diff_prefix
+            or allow_custom_path
+            or is_exe
+            or parent_l.endswith(("/bin", "/sbin", "/openssh"))
+            or parent_l in ("bin", "sbin", "openssh")
+        ):
+            return base_l
+        return ""
+    sep_idx = -1
+    for sep_ch in ("：", "、", "，", "。", "；", "！", "？"):
+        pos = cleaned.rfind(sep_ch)
+        if pos > sep_idx:
+            sep_idx = pos
+    if sep_idx != -1:
+        cleaned = cleaned[sep_idx + 1:]
+    if cleaned and ":" in cleaned:
+        colon_pos = cleaned.rfind(":")
+        if allow_diff_prefix or any(ord(c) > 127 for c in cleaned[:colon_pos]):
+            cleaned = cleaned[colon_pos + 1:]
+    if cleaned and ord(cleaned[0]) > 127:
+        p = 0
+        end = len(cleaned)
+        while p < end and (ord(cleaned[p]) > 127 or cleaned[p] in ":["):
+            p += 1
+        if p < end:
+            cleaned = cleaned[p:]
+    cleaned = cleaned.strip("[]")
+    if not cleaned:
+        return ""
+    base_l = cleaned.lower()
+    if base_l.endswith(".exe"):
+        base_l = base_l[:-4]
+    return base_l if base_l in _REMOTE_CMD_HINTS else ""
+
+
+def _redir_token_skip(tok: str) -> int:
+    if _REDIR_SELF_RE.match(tok):
+        return 1
+    if _REDIR_TARGET_RE.match(tok):
+        return 2
+    return 0
+
+
+def _is_valid_ipv6_with_optional_zone(val: str, require_multi_colon: bool = False) -> bool:
+    addr, sep_pct, zone = val.partition("%")
+    if not addr or len(addr) > 45 or not all(c in _BARE_IPV6_HEX_CHARS for c in addr):
+        return False
+    if require_multi_colon and addr.count(":") < 2:
+        return False
+    try:
+        ipaddress.IPv6Address(addr)
+    except ValueError:
+        return False
+    if sep_pct:
+        return bool(zone) and all(c in _HOST_LITERAL_CHARS for c in zone)
+    return True
+
+
+def _is_valid_user_part(user: str) -> bool:
+    user_name = user.split(":", 1)[0]
+    if not user_name or "/" in user:
+        return False
+    if user_name.startswith("<") and user_name.endswith(">") and len(user_name) > 2:
+        inner_u = user_name[1:-1]
+        return bool(_USER_PART_RE.match(inner_u))
+    if "\\" in user:
+        norm_u = user.replace("\\\\", "\\")
+        norm_name = user_name.replace("\\\\", "\\")
+        if norm_u.count("\\") != 1 or "\\" not in norm_name:
+            return False
+        dom, acct = norm_name.split("\\", 1)
+        return bool(dom and acct and _USER_PART_RE.match(dom) and _USER_PART_RE.match(acct))
+    return bool(_USER_PART_RE.match(user_name))
+
+
+def _split_user_host(val: str) -> tuple[str, str]:
+    if "@" in val:
+        user, host = val.rsplit("@", 1)
+        if _is_valid_user_part(user):
+            return user, host
+    return "", val
+
+
+def _is_valid_host_part(host: str, allow_bare_var: bool = False) -> bool:
+    """Strict O(N) hostname / IPv6 / shell-var / command-sub host validator (zero regex backtracking)."""
+    if not host:
+        return False
+    norm = _normalize_dynamic_exprs(host)
+    if norm is None:
+        return False
+    if norm.startswith("["):
+        return len(norm) > 2 and norm.endswith("]") and _is_valid_ipv6_with_optional_zone(norm[1:-1])
+    if norm.count(":") >= 2 and "$" not in norm:
+        return _is_valid_ipv6_with_optional_zone(norm, require_multi_colon=True)
+    first = norm[0]
+    if not (first.isascii() and (first.isalnum() or first == "_")) and first != "$":
+        return False
+    n = len(norm)
+    i = 0
+    saw_var = False
+    saw_literal = False
+    while i < n:
+        c = norm[i]
+        if c == "$":
+            j = i + 1
+            while j < n and norm[j] in _VAR_NAME_CHARS:
+                j += 1
+            if j == i + 1:
+                return False
+            i = j
+            saw_var = True
+            continue
+        if c in _HOST_LITERAL_CHARS:
+            saw_literal = True
+            i += 1
+            continue
+        return False
+    return saw_literal or (saw_var and allow_bare_var)
+
+
+def _is_remote_host(tok: str, allow_bare_var: bool = False) -> bool:
+    if not tok or tok.startswith(("/", "\\", "./", ".\\", "../", "..\\", "~")):
+        return False
+    norm = _normalize_dynamic_exprs(tok.rstrip("."))
+    if not norm or norm.startswith(("/", "\\", "./", ".\\", "../", "..\\", "~")):
+        return False
+    user, host = _split_user_host(norm)
+    if not host or host.startswith(("/", "\\", "./", ".\\", "../", "..\\", "~")):
+        return False
+    return _is_valid_host_part(host, allow_bare_var=allow_bare_var or bool(user))
+
+
+def _extract_bracketed_ipv6_host(cleaned: str, require_colon_after: bool = False) -> tuple[str, str] | None:
+    """Extract (user_prefix, '[ipv6]') ONLY when '[ipv6]' is a valid host field (never inside a path/query)."""
+    head = _URL_AUTHORITY_END_RE.split(cleaned, maxsplit=1)[0]
+    lbr = head.find("[")
+    if lbr == -1:
+        return None
+    if lbr > 0 and head[lbr - 1] != "@":
+        return None
+    rbr = head.find("]", lbr)
+    if rbr == -1:
+        return None
+    if "\\" in head[:lbr]:
+        return None
+    if not _is_valid_ipv6_with_optional_zone(head[lbr + 1:rbr]):
+        return None
+    after_rbr = cleaned[rbr + 1:]
+    if require_colon_after:
+        if not after_rbr.startswith(":"):
+            return None
+    elif after_rbr and not after_rbr.startswith(":"):
+        return None
+    user_part = ""
+    if lbr > 0:
+        prefix = head[:lbr - 1]
+        norm_prefix = _normalize_dynamic_exprs(prefix)
+        if not norm_prefix or not _is_valid_user_part(norm_prefix):
+            return None
+        if ":" in norm_prefix and not after_rbr.startswith(":"):
+            return None
+        user_part = prefix
+    return user_part, head[lbr:rbr + 1]
+
+
+def _split_host_colon_path(cleaned: str) -> tuple[str, str, str]:
+    """Split at the first ':' outside ${...}, $(...), and `...` in O(N)."""
+    n = len(cleaned)
+    idx = 0
+    while idx < n:
+        ch = cleaned[idx]
+        if ch == "`":
+            end_bt = cleaned.find("`", idx + 1)
+            idx = end_bt + 1 if end_bt != -1 else n
+            continue
+        if ch == "$" and idx + 1 < n and cleaned[idx + 1] == "(":
+            close_idx = _scan_balanced_paren(cleaned, idx + 1)
+            idx = close_idx + 1 if close_idx < n else n
+            continue
+        if ch == "$" and idx + 1 < n and cleaned[idx + 1] == "{":
+            close_idx = _scan_balanced_brace(cleaned, idx + 1)
+            idx = close_idx + 1 if close_idx < n else n
+            continue
+        if ch == ":":
+            return cleaned[:idx], ":", cleaned[idx + 1:]
+        idx += 1
+    return cleaned, "", ""
+
+
+def _sanitize_remote_trigger(cmd: str, target: str) -> str:
+    """Return trigger label with URL credentials, remote paths, query strings, and dynamic expr bodies stripped."""
+    cleaned = _redact_dynamic_exprs(_clean_shell_token(target))
+    if cleaned.lower().startswith(_REMOTE_SCHEMES):
+        scheme, rest = cleaned.split("://", 1)
+        authority = _URL_AUTHORITY_END_RE.split(rest, maxsplit=1)[0]
+        hostport = authority.rsplit("@", 1)[-1]
+        if hostport.startswith("["):
+            rbr = hostport.find("]")
+            host = hostport[:rbr + 1] if rbr != -1 else hostport
+        else:
+            host = hostport.split(":", 1)[0]
+        return f"{cmd} {scheme.lower()}://{host}"
+    # 1. Bracketed IPv6 in host field ONLY (never matches @[...] inside remote paths/queries)
+    ipv6_parts = _extract_bracketed_ipv6_host(cleaned, require_colon_after=False)
+    if ipv6_parts is not None:
+        user_part, host_part = ipv6_parts
+        if user_part and ":" not in user_part:
+            return f"{cmd} {user_part}@{host_part}"
+        return f"{cmd} {host_part}"
+    # 2. Bare IPv6 ONLY for commands that allow unbracketed IPv6 (never scp/rsync host:path or host::module)
+    if cmd in ("ssh", "sftp"):
+        bare_head = _URL_AUTHORITY_END_RE.split(cleaned, maxsplit=1)[0]
+        if bare_head.count(":") >= 2 and _is_valid_ipv6_with_optional_zone(bare_head, require_multi_colon=True):
+            return f"{cmd} {bare_head}"
+    # 3. Determine host:path boundary BEFORE userinfo splitting so '@' in remote filenames never leaks
+    left, sep, right = _split_host_colon_path(cleaned)
+    if not sep:
+        host_only = _URL_AUTHORITY_END_RE.split(cleaned, maxsplit=1)[0]
+        return f"{cmd} {host_only}"
+    if cmd == "ssh" and "@" not in left and "/" not in left and "@" in right:
+        right_before_sep = _URL_AUTHORITY_END_RE.split(right, maxsplit=1)[0]
+        if "@" in right_before_sep:
+            _, after_at = right_before_sep.rsplit("@", 1)
+            host_only, _, _ = _split_host_colon_path(after_at)
+            host_only = _URL_AUTHORITY_END_RE.split(host_only, maxsplit=1)[0]
+            return f"{cmd} {host_only}"
+    host_only = _URL_AUTHORITY_END_RE.split(left, maxsplit=1)[0]
+    return f"{cmd} {host_only}"
+
+
+def _is_remote_transfer_operand(arg: str) -> bool:
+    cleaned = _clean_shell_token(arg)
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(_REMOTE_SCHEMES):
+        return True
+    if cleaned.startswith(("/", "\\", "./", ".\\", "../", "..\\", "~/", "~\\")):
+        return False
+    if _extract_bracketed_ipv6_host(cleaned, require_colon_after=True) is not None:
+        return True
+    host_tok, sep, rest = _split_host_colon_path(cleaned)
+    if not sep:
+        return False
+    norm_host = _normalize_dynamic_exprs(host_tok)
+    if not norm_host or "/" in norm_host:
+        return False
+    if "\\" in norm_host:
+        u_part, h_part = _split_user_host(norm_host)
+        if not u_part or "\\" in h_part:
+            return False
+    if rest.startswith("//") and "@" not in norm_host and norm_host.lower() in _NON_REMOTE_URL_SCHEMES:
+        return False
+    if len(norm_host) == 1 and (rest.startswith("\\") or (norm_host.isupper() and rest.startswith("/"))):
+        return False
+    if _ISO_TS_PREFIX_RE.match(norm_host):
+        return False
+    return _is_remote_host(host_tok, allow_bare_var=True)
+
+
+def _parse_ssh_host_opt(opt_val: str) -> tuple[str, str] | None:
+    """Parse 'ProxyJump[=| ]<val>' or 'HostName[=| ]<val>' in strict O(N) with zero regex backtracking."""
+    s = _clean_shell_token(opt_val).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("proxyjump"):
+        key_len = 9
+    elif low.startswith("hostname"):
+        key_len = 8
+    else:
+        return None
+    key = s[:key_len]
+    rest = s[key_len:]
+    if not rest or "\n" in rest or "\r" in rest:
+        return None
+    if rest[0] == "=":
+        val = rest[1:].strip()
+    elif rest[0] in " \t":
+        rest_l = rest.lstrip(" \t")
+        val = rest_l[1:].strip() if rest_l.startswith("=") else rest_l.strip()
+    else:
+        return None
+    if not val:
+        return None
+    return key, val
+
+
+def _check_jump_spec(spec: str) -> str | None:
+    safe_spec = _redact_dynamic_exprs(spec)
+    for item in safe_spec.split(","):
+        cleaned = _clean_shell_token(item)
+        if not cleaned or cleaned.lower() == "none":
+            continue
+        if cleaned.startswith("[") or "@" in cleaned and cleaned.rsplit("@", 1)[1].startswith("["):
+            candidate = cleaned.rsplit("]:", 1)[0] + "]" if "]:" in cleaned else cleaned
+        elif cleaned.count(":") == 1:
+            candidate = cleaned.split(":", 1)[0]
+        else:
+            candidate = cleaned
+        if _is_remote_host(candidate, allow_bare_var=True):
+            return cleaned
+    return None
+
+
+def _extract_cmd_subs(inner: str) -> list[str]:
+    """Extract only $(...) and `...` sub-expressions containing remote cmd hints in strict O(N)."""
+    subs: list[str] = []
+    n = len(inner)
+    p_matches = _build_paren_matches(inner) if "$(" in inner else {}
+    i = 0
+    while i < n:
+        c = inner[i]
+        if c == "$" and i + 1 < n and inner[i + 1] == "(":
+            close_idx = p_matches.get(i + 1)
+            if close_idx is not None:
+                body = inner[i + 2:close_idx]
+                if any(h in body.lower() for h in _REMOTE_CMD_HINTS):
+                    subs.append(body)
+                i = close_idx + 1
+                continue
+            i += 2
+            continue
+        if c == "`":
+            end_bt = inner.find("`", i + 1)
+            if end_bt != -1:
+                body = inner[i + 1:end_bt]
+                if any(h in body.lower() for h in _REMOTE_CMD_HINTS):
+                    subs.append(body)
+                i = end_bt + 1
+                continue
+            break
+        i += 1
+    return subs
+
+
+def _tokenize_shell_segments(text: str, _depth: int = 0) -> list[list[tuple[str, bool]]]:
+    """True O(N) index-based shell segment tokenizer (returns (token, was_quoted) pairs)."""
+    src = _LINE_CONT_RE.sub(" ", text)
+    n = len(src)
+    brace_matches = _build_brace_matches(src) if "${" in src else {}
+    paren_matches = _build_paren_matches(src) if ("$(" in src or "<(" in src or ">(" in src) else {}
+    segments: list[list[tuple[str, bool]]] = []
+    cur_seg: list[tuple[str, bool]] = []
+    seg_in_remote_cmd = False
+    seg_in_sshpass = False
+    extra_sub: list[str] = []
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch.isspace() and ch not in "\r\n":
+            i += 1
+            continue
+        if ch == "#":
+            # Terminate current command args at '#' without skipping comment text (comments may still contain remote hosts).
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+                seg_in_remote_cmd = False
+                seg_in_sshpass = False
+            while i < n and src[i] == "#":
+                i += 1
+            continue
+        if ch in _CLAUSE_SEPS and not (ch == "&" and i + 1 < n and src[i + 1] == ">"):
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+                seg_in_remote_cmd = False
+                seg_in_sshpass = False
+            i += 1
+            continue
+        if ch == "`" and src.startswith("```", i):
+            if cur_seg:
+                segments.append(cur_seg)
+                cur_seg = []
+                seg_in_remote_cmd = False
+                seg_in_sshpass = False
+            while i < n and src[i] == "`":
+                i += 1
+            continue
+        parts: list[str] = []
+        had_quotes = False
+        prev_tok_clean = _clean_shell_token(cur_seg[-1][0]) if (cur_seg and len(cur_seg[-1][0]) <= 32) else ""
+        prev_is_filter = seg_in_remote_cmd and prev_tok_clean in _FILTER_VALUE_FLAGS
+        prev_is_secret_arg = (
+            seg_in_sshpass
+            and len(prev_tok_clean) >= 2
+            and prev_tok_clean.startswith("-")
+            and not prev_tok_clean.startswith("--")
+            and prev_tok_clean[-1] in ("p", "P")
+        )
+        while i < n:
+            c = src[i]
+            if c.isspace() and c not in "\r\n":
+                break
+            if c == "`" and src.startswith("```", i):
+                break
+            if c == "&" and i + 1 < n and src[i + 1] == ">":
+                if parts or had_quotes:
+                    break
+                if i + 2 < n and src[i + 2] == ">":
+                    parts.append("&>>")
+                    i += 3
+                else:
+                    parts.append("&>")
+                    i += 2
+                break
+            if c in _CLAUSE_SEPS:
+                break
+            if c in ("$", "<", ">") and i + 1 < n and src[i + 1] == "(":
+                close_idx = paren_matches.get(i + 1)
+                if close_idx is not None:
+                    inner_sub = src[i + 2:close_idx]
+                    if _depth < 4 and any(h in inner_sub.lower() for h in _REMOTE_CMD_HINTS):
+                        extra_sub.append(inner_sub)
+                    parts.append(src[i:close_idx + 1])
+                    i = close_idx + 1
+                    continue
+                parts.append(src[i:i + 2])
+                i += 2
+                break
+            if c == "$" and i + 1 < n and src[i + 1] == "{":
+                close_idx = brace_matches.get(i + 1)
+                if close_idx is not None:
+                    inner_brace = src[i + 2:close_idx]
+                    if _depth < 4 and any(h in inner_brace.lower() for h in _REMOTE_CMD_HINTS):
+                        extra_sub.append(inner_brace)
+                    parts.append(src[i:close_idx + 1])
+                    i = close_idx + 1
+                    continue
+                parts.append("${")
+                i += 2
+                continue
+            if c in "<>":
+                if c == "<" and not parts and not had_quotes and i + 1 < n and src[i + 1].isascii() and (src[i + 1].isalpha() or src[i + 1] == "_"):
+                    # Doc/prompt placeholder like '<key>' (must end at boundary) or HTML tag like '<code>';
+                    # never swallows chained shell redirections such as '<script.sh>output.log'.
+                    p = i + 1
+                    lim = min(n, i + 66)
+                    while p < lim and src[p] in _PLACEHOLDER_CHARS:
+                        p += 1
+                    if p < lim and src[p] == ">":
+                        tag_body = src[i + 1:p].lower()
+                        if p + 1 < n and src[p + 1] == "@":
+                            # Username placeholder glued to real host: <user>@prod.example.org
+                            parts.append(src[i:p + 1])
+                            i = p + 1
+                            continue
+                        after_gt = p + 1 >= n or src[p + 1].isspace() or src[p + 1] in _CLAUSE_SEPS
+                        if after_gt or tag_body in _HTML_INLINE_TAGS:
+                            parts.append(src[i:p + 1])
+                            i = p + 1
+                            break
+                prefix = "".join(parts)
+                if (parts or had_quotes) and not prefix.isdigit():
+                    break
+                if c == "<":
+                    if src.startswith("<<-", i):
+                        parts.append("<<-")
+                        i += 3
+                    elif src.startswith("<<<", i):
+                        parts.append("<<<")
+                        i += 3
+                    elif src.startswith("<<", i) or src.startswith("<>", i):
+                        parts.append(src[i:i + 2])
+                        i += 2
+                    elif src.startswith("<&", i):
+                        parts.append("<&")
+                        i += 2
+                        if i < n and src[i] == "-":
+                            parts.append("-")
+                            i += 1
+                        else:
+                            d0 = i
+                            while i < n and src[i].isdigit():
+                                i += 1
+                            if i > d0:
+                                parts.append(src[d0:i])
+                    else:
+                        parts.append("<")
+                        i += 1
+                else:
+                    if src.startswith(">>", i):
+                        parts.append(">>")
+                        i += 2
+                    elif src.startswith(">&", i):
+                        parts.append(">&")
+                        i += 2
+                        if i < n and src[i] == "-":
+                            parts.append("-")
+                            i += 1
+                        else:
+                            d0 = i
+                            while i < n and src[i].isdigit():
+                                i += 1
+                            if i > d0:
+                                parts.append(src[d0:i])
+                    else:
+                        parts.append(">")
+                        i += 1
+                break
+            if c in ("'", '"', "`"):
+                if c == "'" and not had_quotes and len(parts) == 1 and _is_english_apostrophe(src, i, parts[0]):
+                    parts.append("'")
+                    i += 1
+                    continue
+                had_quotes = True
+                q = c
+                i += 1
+                q_parts: list[str] = []
+                seg_start = i
+                while i < n and src[i] != q:
+                    if q == '"' and src[i] == "$" and i + 1 < n and src[i + 1] == "(":
+                        close_idx = paren_matches.get(i + 1)
+                        if close_idx is not None:
+                            i = close_idx + 1
+                            continue
+                    if src[i] == "\\" and q == '"' and i + 1 < n and src[i + 1] in ('"', "\\", "`", "$"):
+                        if i > seg_start:
+                            q_parts.append(src[seg_start:i])
+                        q_parts.append(src[i + 1])
+                        i += 2
+                        seg_start = i
+                        continue
+                    i += 1
+                if i > seg_start:
+                    q_parts.append(src[seg_start:i])
+                closed_q = i < n and src[i] == q
+                if closed_q:
+                    i += 1
+                inner = "".join(q_parts)
+                embedded_bt = (
+                    q == "`"
+                    and closed_q
+                    and bool(inner)
+                    and (
+                        bool(parts)
+                        or seg_in_remote_cmd
+                        or (i < n and not src[i].isspace() and src[i] not in _CLAUSE_SEPS)
+                    )
+                )
+                parts.append(f"$({inner})" if embedded_bt else inner)
+                if _depth < 4 and any(ch_w.isspace() for ch_w in inner) and any(h in inner.lower() for h in _REMOTE_CMD_HINTS):
+                    stripped_in = inner.lstrip()
+                    first_word = stripped_in.split(None, 1)[0] if stripped_in else ""
+                    is_local_path_q = (
+                        seg_in_remote_cmd
+                        and ("/" in first_word or "\\" in first_word)
+                        and not stripped_in.lower().startswith(("/usr/bin/", "/bin/", "/usr/local/bin/", "/sbin/"))
+                    )
+                    prefix_flag = parts[0].split("=", 1)[0] if len(parts) == 2 and len(parts[0]) <= 20 else ""
+                    is_filter_arg = prev_is_filter or (seg_in_remote_cmd and prefix_flag in _FILTER_VALUE_FLAGS)
+                    is_secret_env = (
+                        len(parts) == 2
+                        and len(parts[0]) <= 64
+                        and parts[0].endswith("=")
+                        and any(k in parts[0].upper() for k in _SECRET_ENV_HINTS)
+                    )
+                    is_attached_sshpass_p = (
+                        seg_in_sshpass
+                        and len(parts) == 2
+                        and len(parts[0]) >= 2
+                        and parts[0].startswith("-")
+                        and not parts[0].startswith("--")
+                        and parts[0][-1] in ("p", "P")
+                    )
+                    is_secret_arg = prev_is_secret_arg or is_attached_sshpass_p or is_secret_env
+                    is_attached_remote = (
+                        seg_in_remote_cmd
+                        and len(parts) >= 2
+                        and len(parts[0]) <= 256
+                        and _is_remote_transfer_operand(parts[0])
+                    )
+                    is_remote_path_arg = is_attached_remote or (
+                        seg_in_remote_cmd and not first_word.endswith(":") and _is_remote_transfer_operand(first_word)
+                    )
+                    if q == "`" or stripped_in.lower().startswith("proxycommand"):
+                        extra_sub.append(inner)
+                    elif is_local_path_q or is_filter_arg or is_remote_path_arg or is_secret_arg:
+                        # Only inspect embedded $(...) / `...` command substitutions inside path/filter/password args,
+                        # never re-parse the remote filename or password itself as a standalone command.
+                        if q == '"' and ("$(" in inner or "`" in inner):
+                            extra_sub.extend(_extract_cmd_subs(inner))
+                    else:
+                        # Expand JSON-escaped whitespace (\n, \r, \t) in non-path double-quoted strings (e.g., decide JSON).
+                        sub_text = inner
+                        if q == '"' and "\\" in sub_text and not (len(stripped_in) >= 3 and stripped_in[1:3] == ":\\"):
+                            sub_text = sub_text.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+                        extra_sub.append(sub_text)
+                continue
+            if c == "\\":
+                if i + 1 < n and src[i + 1] in _SHELL_ESCAPE_METACHARS:
+                    parts.append(src[i + 1])
+                    i += 2
+                else:
+                    parts.append("\\")
+                    i += 1
+                continue
+            start = i
+            while (
+                i < n
+                and not src[i].isspace()
+                and src[i] not in "\\'\"`<>"
+                and src[i] not in _CLAUSE_SEPS
+                and not (src[i] == "$" and i + 1 < n and src[i + 1] in ("(", "{"))
+            ):
+                i += 1
+            if i == start:
+                parts.append(src[i])
+                i += 1
+            else:
+                parts.append(src[start:i])
+        tok = "".join(parts)
+        if tok or had_quotes:
+            if not had_quotes:
+                if not seg_in_remote_cmd and _cmd_basename(tok, allow_diff_prefix=(not cur_seg), allow_custom_path=True) in _REMOTE_CMD_HINTS:
+                    seg_in_remote_cmd = True
+                    seg_in_sshpass = False
+                elif not seg_in_remote_cmd and not seg_in_sshpass and len(tok) <= 256:
+                    tok_base = _clean_shell_token(tok).replace("\\", "/").rsplit("/", 1)[-1].lower()
+                    if tok_base in ("sshpass", "sshpass.exe"):
+                        seg_in_sshpass = True
+            cur_seg.append((tok, had_quotes))
+    if cur_seg:
+        segments.append(cur_seg)
+    for inner in extra_sub:
+        segments.extend(_tokenize_shell_segments(inner, _depth + 1))
+    return segments
+
+
+def _detect_remote_shell_commands(combined: str) -> list[str]:
+    """Strict O(N) single-pass parser for remote ssh/sftp/scp/rsync commands."""
+    lower_all = combined.lower()
+    if not any(h in lower_all for h in _REMOTE_CMD_HINTS):
+        return []
+    hits: list[str] = []
+    for raw_tokens in _tokenize_shell_segments(combined):
+        # Strip shell redirections before option/operand parsing (matches POSIX shell argv order)
+        tokens: list[str] = []
+        token_quoted: list[bool] = []
+        k_tok = 0
+        raw_len = len(raw_tokens)
+        while k_tok < raw_len:
+            raw_t, raw_q = raw_tokens[k_tok]
+            rskip = 0 if raw_q else _redir_token_skip(raw_t)
+            if rskip:
+                if (
+                    rskip == 2
+                    and raw_t == ">"
+                    and not tokens
+                    and k_tok + 1 < raw_len
+                    and (
+                        raw_tokens[k_tok + 1][0] == ">"
+                        or _cmd_basename(raw_tokens[k_tok + 1][0], allow_diff_prefix=True) in _REMOTE_CMD_HINTS
+                    )
+                ):
+                    k_tok += 1
+                    continue
+                k_tok += rskip
+                continue
+            tokens.append(raw_t)
+            token_quoted.append(raw_q)
+            k_tok += 1
+        n = len(tokens)
+        idx = 0
+        at_cmd_pos = True
+        cur_wrapper: str | None = None
+        wrapper_skip_pos = 0
+        while idx < n:
+            if token_quoted[idx]:
+                # Quoted single tokens like `grep -w 'ssh' README.md` or "Check `ssh` version" are string literals,
+                # unless placed at command position with an explicit remote host (@ or ://).
+                cmd = ""
+                if (at_cmd_pos or cur_wrapper is not None) and idx + 1 < n:
+                    cand = _cmd_basename(tokens[idx], allow_diff_prefix=(idx == 0), allow_custom_path=True)
+                    nxt_c = _clean_shell_token(tokens[idx + 1])
+                    if cand in _REMOTE_CMD_HINTS and ("@" in nxt_c or "://" in nxt_c):
+                        cmd = cand
+            else:
+                cmd = _cmd_basename(tokens[idx], allow_diff_prefix=(idx == 0), allow_custom_path=(at_cmd_pos or cur_wrapper is not None))
+            if cmd in ("ssh", "sftp"):
+                vflags = _SSH_VALUE_FLAGS if cmd == "ssh" else _SFTP_VALUE_FLAGS
+                j = idx + 1
+                end_opts = False
+                while j < n:
+                    tok = _clean_shell_token(tokens[j])
+                    if not tok:
+                        j += 1
+                        continue
+                    if not end_opts and tok == "--":
+                        end_opts = True
+                        j += 1
+                        continue
+                    if not end_opts and tok.startswith("-") and len(tok) > 1:
+                        if not tok.startswith("--"):
+                            consumed_next = False
+                            for k in range(1, len(tok)):
+                                fl = tok[k]
+                                if fl in vflags:
+                                    opt_val = tok[k + 1:] if k + 1 < len(tok) else (tokens[j + 1] if j + 1 < n else "")
+                                    if k + 1 == len(tok):
+                                        consumed_next = True
+                                    if fl == "J":
+                                        jump = _check_jump_spec(opt_val)
+                                        if jump:
+                                            hits.append(_sanitize_remote_trigger(f"{cmd} -J", jump))
+                                    elif fl == "o":
+                                        parsed_opt = _parse_ssh_host_opt(opt_val)
+                                        if parsed_opt:
+                                            jump = _check_jump_spec(parsed_opt[1])
+                                            if jump:
+                                                hits.append(_sanitize_remote_trigger(f"{cmd} {parsed_opt[0]}", jump))
+                                    break
+                            j += 2 if consumed_next else 1
+                            continue
+                        j += 1
+                        continue
+                    if tok in _PASSTHROUGH_EXPANSIONS or (tok.startswith("${") and tok.endswith(("[@]}", "[*]}"))):
+                        j += 1
+                        continue
+                    trimmed_tok = _clean_shell_token(_trim_trailing_non_ascii(tok))
+                    ssh_target = trimmed_tok[:-1] if cmd == "ssh" and trimmed_tok.endswith(":") and not trimmed_tok.endswith("::") else trimmed_tok
+                    if ssh_target.lower().startswith(("ssh://", "sftp://")) or _is_remote_host(ssh_target, allow_bare_var=True):
+                        hits.append(_sanitize_remote_trigger(cmd, ssh_target))
+                    elif _is_remote_transfer_operand(tok):
+                        hits.append(_sanitize_remote_trigger(cmd, tok))
+                    break
+                idx = j + 1
+                at_cmd_pos = False
+                cur_wrapper = None
+                wrapper_skip_pos = 0
+                continue
+            if cmd in ("scp", "rsync"):
+                j = idx + 1
+                end_opts = False
+                pos_count = 0
+                saw_sentence_end = False
+                while j < n:
+                    tok = _clean_shell_token(tokens[j])
+                    if not tok:
+                        j += 1
+                        continue
+                    if not end_opts and tok == "--":
+                        end_opts = True
+                        j += 1
+                        continue
+                    if not end_opts and tok.startswith("-") and len(tok) > 1:
+                        if cmd == "rsync":
+                            if tok == "--rsh":
+                                if j + 1 < n and _SSH_WORD_RE.search(_clean_shell_token(tokens[j + 1])):
+                                    hits.append("rsync --rsh ssh")
+                                j += 2
+                                continue
+                            if tok.startswith("--rsh="):
+                                if _SSH_WORD_RE.search(tok.split("=", 1)[1]):
+                                    hits.append("rsync --rsh=ssh")
+                                j += 1
+                                continue
+                            if tok in _RSYNC_LONG_VALUE_FLAGS:
+                                j += 2
+                                continue
+                            if not tok.startswith("--"):
+                                consumed_next = False
+                                for k in range(1, len(tok)):
+                                    fl = tok[k]
+                                    if fl in _RSYNC_SHORT_VALUE_FLAGS:
+                                        opt_val = tok[k + 1:] if k + 1 < len(tok) else (tokens[j + 1] if j + 1 < n else "")
+                                        if k + 1 == len(tok):
+                                            consumed_next = True
+                                        if fl == "e" and _SSH_WORD_RE.search(_clean_shell_token(opt_val)):
+                                            hits.append("rsync -e ssh")
+                                        break
+                                j += 2 if consumed_next else 1
+                                continue
+                        else:
+                            if not tok.startswith("--"):
+                                consumed_next = False
+                                for k in range(1, len(tok)):
+                                    fl = tok[k]
+                                    if fl in _SCP_VALUE_FLAGS:
+                                        opt_val = tok[k + 1:] if k + 1 < len(tok) else (tokens[j + 1] if j + 1 < n else "")
+                                        if k + 1 == len(tok):
+                                            consumed_next = True
+                                        if fl == "J":
+                                            jump = _check_jump_spec(opt_val)
+                                            if jump:
+                                                hits.append(_sanitize_remote_trigger("scp -J", jump))
+                                        elif fl == "o":
+                                            parsed_opt = _parse_ssh_host_opt(opt_val)
+                                            if parsed_opt:
+                                                jump = _check_jump_spec(parsed_opt[1])
+                                                if jump:
+                                                    hits.append(_sanitize_remote_trigger(f"scp {parsed_opt[0]}", jump))
+                                        break
+                                j += 2 if consumed_next else 1
+                                continue
+                        j += 1
+                        continue
+                    if saw_sentence_end and len(tok) >= 2 and tok[0].isupper():
+                        if tok.endswith(":") and "@" not in tok and len(tok) >= 3 and tok[1:-1].islower() and j + 1 < n and not tokens[j + 1].startswith("-"):
+                            break
+                        if tok[1:].islower() and j + 1 < n and tokens[j + 1].endswith(":") and "@" not in tokens[j + 1]:
+                            break
+                    if _is_remote_transfer_operand(tok):
+                        hits.append(_sanitize_remote_trigger(cmd, tok))
+                    else:
+                        nested_cmd = "" if token_quoted[j] else _cmd_basename(tokens[j])
+                        if nested_cmd in _REMOTE_CMD_HINTS:
+                            if nested_cmd in ("scp", "rsync"):
+                                if pos_count >= 2:
+                                    break
+                            elif j + 1 < n:
+                                nxt_tok = _clean_shell_token(tokens[j + 1])
+                                if not _is_remote_transfer_operand(nxt_tok):
+                                    prev_conj = j > idx + 1 and _clean_shell_token(tokens[j - 1]).lower() in _PROSE_CONJUNCTIONS
+                                    nxt_trimmed = _clean_shell_token(_trim_trailing_non_ascii(nxt_tok))
+                                    nxt_is_host = (
+                                        nxt_trimmed.lower().startswith(("ssh://", "sftp://"))
+                                        or _is_remote_host(nxt_trimmed, allow_bare_var=True)
+                                    )
+                                    nxt_explicit = (
+                                        nxt_trimmed.lower().startswith(("ssh://", "sftp://"))
+                                        or ("@" in nxt_trimmed and _is_remote_host(nxt_trimmed, allow_bare_var=True))
+                                    )
+                                    nxt_is_flag = nxt_tok.startswith("-") and len(nxt_tok) > 1
+                                    if (pos_count >= 2 and (nxt_is_host or nxt_is_flag)) or (prev_conj and (nxt_is_host or nxt_is_flag)) or nxt_explicit:
+                                        break
+                    pos_count += 1
+                    if pos_count >= 2 and tokens[j].endswith((".", ",", "?", "!", "，", "。", "；")):
+                        raw_op = tokens[j]
+                        if raw_op in (".", "..") or raw_op.endswith(("/.", "\\.")):
+                            saw_sentence_end = True
+                        else:
+                            j += 1
+                            break
+                    j += 1
+                idx = j
+                at_cmd_pos = False
+                cur_wrapper = None
+                wrapper_skip_pos = 0
+                continue
+            raw_cur = _clean_shell_token(tokens[idx])
+            cur_l = raw_cur.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if cur_l.endswith(".exe"):
+                cur_l = cur_l[:-4]
+            if at_cmd_pos and cur_l in _PROMPT_PREFIXES:
+                idx += 1
+                continue
+            if cur_l in _SHELL_WRAPPER_VALUE_FLAGS:
+                cur_wrapper = cur_l
+                wrapper_skip_pos = 1 if cur_l == "timeout" else 0
+                at_cmd_pos = True
+                idx += 1
+                continue
+            if (at_cmd_pos or cur_wrapper is not None) and _ENV_ASSIGN_RE.match(raw_cur):
+                idx += 1
+                continue
+            if cur_wrapper is not None:
+                if raw_cur == "--":
+                    idx += 1
+                    continue
+                if raw_cur.startswith("-") and len(raw_cur) > 1:
+                    val_flags = _SHELL_WRAPPER_VALUE_FLAGS[cur_wrapper]
+                    takes_val = raw_cur in val_flags or (not raw_cur.startswith("--") and f"-{raw_cur[-1]}" in val_flags)
+                    idx += 2 if takes_val else 1
+                    continue
+                if wrapper_skip_pos > 0:
+                    wrapper_skip_pos -= 1
+                    idx += 1
+                    continue
+                cur_wrapper = None
+                at_cmd_pos = False
+                idx += 1
+                continue
+            at_cmd_pos = False
+            idx += 1
+    return hits
 
 
 def _isolation_patterns() -> tuple[str, ...]:
@@ -225,6 +1467,10 @@ def _detect_cn_restricted_context(
             _add(m.group(0).strip())
             if len(hits) >= 12:
                 return hits
+    for remote_hit in _detect_remote_shell_commands(combined):
+        _add(remote_hit)
+        if len(hits) >= 12:
+            return hits
     return hits
 
 

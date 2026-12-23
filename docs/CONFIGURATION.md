@@ -66,7 +66,7 @@ python3 skills/ccg/scripts/ccg_runner.py --version
 
 `python3 skills/ccg/scripts/ccg_runner.py config --json [--harness <H>]` 返回如下顶层 JSON 键，便于排障或自动化脚本消费：
 
-- `version`：当前插件/Runner 版本号（如 `"1.4.0"`）。
+- `version`：当前插件/Runner 版本号（如 `"1.4.1"`）。
 - `harness` / `harness_reason`：生效的宿主（`antigravity` \| `claude-code` \| `codex`）及判定来源（`flag` / `env:CCG_HARNESS` / `state` / 环境标记 / `default`）。
 - `paths`：`{scratch_dir, ide_install_dir, gemini_api_env_file, codex_policy_file}`。
 - `proxy`：解析生效的代理地址（未启用时为 `null`）。

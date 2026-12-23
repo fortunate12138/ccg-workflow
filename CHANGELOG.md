@@ -2,6 +2,14 @@
 
 本项目的所有重要版本变更均记录在此文件中。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
+## [1.4.1] - 2026-12-23
+
+### 修复（Fixed）
+- 将基础设施隔离 Guard 对 `ssh`/`sftp`/`scp`/`rsync` 远程命令的识别改为严格线性时间 `O(N)` 的命令参数解析器：正确识别带选项/包装命令的 `ssh`/`sftp`（如 `-i <key>`、`-B`、`-X`、`sudo`/`env`/`sshpass`、重定向与进程替换）以及 `scp`/`rsync` 远程目标（`user@host`、`host:`、`host:path`、方括号 IPv6 `%zone`、动态变量/命令替换主机、`scp://`/`rsync://`、`-e ssh`/`--rsh`），同时脱敏触发记录中的 URL 凭据、远程路径、查询参数与动态表达式内容，不再误拦纯本地命令（如 `rsync -a --exclude=...`、Windows 盘符路径、含 `@` 或时间戳的本地路径），并消除长文本与正则回溯风险。
+
+### 变更（Changed）
+- 明确全链路 **Tier 1 本地 `claude-cli` 优先原则**：当当前路由既未隔离 Claude（`claude_cli_isolated` 为 `false`）也未降级至 Tier 3（`architect_lead.engine != "carbon"`）时，主控规划、Phase 4 独立复查以及外部 Gemini（`gemini-web` / `gemini-api` / `gemini-browser`）不可用时的兜底均优先调用本地 `ccg_runner.py claude-exec`（并传入最新配额数据）；仅当 `claude-exec` 返回 `exit 42`（按 `fallback_engine` 分流）或 `route` 选中 Tier 2 时才降级至 Antigravity 内置 Opus 5.5；区分 `exit 44` 的参数冲突（`CORRECT_ARGUMENTS_AND_RETRY`）与基础设施隔离（跳过所有 Claude 引擎交由 Carbon / `ext-worker` 处理）。
+
 ## [1.4.0] - 2026-12-23
 
 ### 新增（Added）
