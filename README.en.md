@@ -18,7 +18,7 @@
 
 | Host Harness | Lead Architect (`architect_lead`) | Backend Coding (`backend`) | Cross-Model Review (`review`) | Frontend & Long Context (`frontend_and_context`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-review` → `reviewer-neon` Swarm | `gemini-4-carbon-high` → `gemini-4-hydrogen-high` |
+| **Antigravity** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-review` → `reviewer-neon` Swarm | `gemini-4-carbon-high` → `gemini-helium-high` |
 | **Claude Code** | `host` (Claude Code session acts as Lead) | `codex-cli` → `gemini-api` → `host` | `codex-review` → `gemini-review` → `host` | `gemini-api` (draft + host apply) → `host` |
 | **OpenAI Codex** | `claude-cli` (via `claude-exec`) → `host` (Codex) | `host` (Codex implements directly) | `claude-exec (read-only)` → `gemini-api` → `host` | `gemini-api` (draft + host apply) → `host` |
 
@@ -123,7 +123,7 @@ $ccg Refactor the order state machine, add edge-case unit tests, and run a stric
 All settings are controlled via optional `CCG_*` environment variables (see [`examples/ccg.env.example`](./examples/ccg.env.example)):
 
 - **Proxy**: `CCG_PROXY="http://127.0.0.1:<port>"` (`off` / `none` disables proxy; unset reads `~/.profile` proxy exports with **no hardcoded fallback port**).
-- **Model Overrides**: `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_HYDROGEN_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, `CCG_GEMINI_API_MODEL`, `CCG_GEMINI_API_REVIEW_MODEL`.
+- **Model Overrides**: `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_HELIUM_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, `CCG_GEMINI_API_MODEL`, `CCG_GEMINI_API_REVIEW_MODEL`.
 - **External Gemini Fallback & Optional Guards**:
   - `CCG_ALLOW_EXTERNAL_GEMINI`: controls whether routing / `exit 42` fallback may use the external `gemini-api` CLI (unset follows the Phase 2 `grill-me` user decision `off` / `review_only` / `all`; set `0`/`off`/`false` to disable completely, `review_only` for review-only, or `1`/`on`/`true`/`all` to allow all);
   - `CCG_CODEX_ACCOUNT_GUARD=personal` (`off` by default): enforces personal Codex workspace plans + optional allowlist in [`examples/ccg_personal_policy.example.json`](./examples/ccg_personal_policy.example.json);
@@ -162,7 +162,7 @@ See **[`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)**, **[`docs/ARCHITECTUR
 The installer checks existing Codex/Claude plugin configurations in read-only mode and emits a non-destructive warning if another `ccg-workflow` plugin (exposing a `ccg` skill) is present. To avoid duplicate `/ccg` or `$ccg` entries, either remove the older plugin (`codex plugin remove ccg-workflow@<other-marketplace>`) or stick to a single installation method (native plugin *or* personal skill).
 
 **2. Model names change over time — how do I update them without editing code?**  
-Every built-in model ID is just a default. Override any role via `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, or `CCG_GEMINI_API_MODEL` (see [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)).
+Every built-in model ID is just a default. Override any role via `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_HELIUM_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, or `CCG_GEMINI_API_MODEL` (see [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)).
 
 **3. Why do `claude-exec` or `gemini-exec` calls fail with network errors inside a Codex host?**  
 Codex's default `workspace-write` sandbox may disable outbound network access, preventing child CLIs from reaching external APIs. Launch Codex with sandbox network access enabled (for example `codex -c sandbox_workspace_write.network_access=true`) if you want cross-CLI planning or `gemini-review`; otherwise, the workflow gracefully falls back to the Codex host itself.

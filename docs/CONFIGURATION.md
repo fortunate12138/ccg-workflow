@@ -34,7 +34,7 @@ python3 skills/ccg/scripts/ccg_runner.py --version
 | `CCG_OPUS_MODEL` | `claude-opus-5-5-high` | Antigravity Tier 2 主控架构师 Swarm 模型 ID（同时作为 `--opus-model` 默认值）。 |
 | `CCG_CARBON_MODEL` | `gemini-4-carbon-high` | Antigravity Tier 3 主控兜底与前端主力模型 ID（同时作为 `--carbon-model` 默认值）。 |
 | `CCG_NEON_MODEL` | `gemini-4-neon-high` | Antigravity 后端与交叉审查降级 Swarm 模型 ID（同时作为 `--neon-model` 默认值）。 |
-| `CCG_HYDROGEN_MODEL` | `gemini-4-hydrogen-high` | Antigravity 轻量/辅助前端模型 ID。 |
+| `CCG_HELIUM_MODEL` | `gemini-helium-high` | Antigravity 前端与长上下文角色的备用模型 ID。仅当新变量未设置时，才原样使用已弃用的 `CCG_HYDROGEN_MODEL`。两个变量的空串或纯空白值都视为未设置。 |
 | `CCG_CODEX_DEFAULT_MODEL` | `gpt-6.2-sol` | Codex CLI 默认模型 ID（注：若 `~/.codex/config.toml` 中已配置顶层 `model`，则优先使用 `config.toml` 中的设置）。 |
 | `CCG_GEMINI_API_MODEL` | `gemini-4-neon` | `gemini-exec` 子命令的默认生成模型 ID。 |
 | `CCG_GEMINI_API_REVIEW_MODEL` | `gemini-4-neon` | `gemini-review` 子命令的默认代码审查模型 ID。 |
@@ -66,11 +66,11 @@ python3 skills/ccg/scripts/ccg_runner.py --version
 
 `python3 skills/ccg/scripts/ccg_runner.py config --json [--harness <H>]` 返回如下顶层 JSON 键，便于排障或自动化脚本消费：
 
-- `version`：当前插件/Runner 版本号（如 `"1.3.0"`）。
+- `version`：当前插件/Runner 版本号（如 `"1.4.0"`）。
 - `harness` / `harness_reason`：生效的宿主（`antigravity` \| `claude-code` \| `codex`）及判定来源（`flag` / `env:CCG_HARNESS` / `state` / 环境标记 / `default`）。
 - `paths`：`{scratch_dir, ide_install_dir, gemini_api_env_file, codex_policy_file}`。
 - `proxy`：解析生效的代理地址（未启用时为 `null`）。
-- `models`：各角色与子命令当前生效的模型映射。
+- `models`：各角色与子命令当前生效的模型映射。Antigravity 的 `route` 输出中，`frontend_and_context.fallback` 与 `models.helium` 的值相同。
 - `guards`：`{"codex_account": "off"|"personal", "claude_isolation": "off"|"on", "allow_external_gemini": "auto"|"off"|"review_only"|"all"}`。
 - `show_email`：布尔值，是否明文显示邮箱。
 - `claude_write_permission_mode`：`claude-exec` 写模式权限配置。

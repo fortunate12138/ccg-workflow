@@ -124,6 +124,7 @@ class HarnessTests(RunnerCase):
                 for role in ("architect_lead", "backend_and_review", "frontend_and_context"):
                     self.assertIsNone(route[role]["fallback"])
                     self.assertNotIn("gemini-4-", json.dumps(route[role]))
+                    self.assertNotIn("gemini-helium-", json.dumps(route[role]))
 
     @POSIX_STUBS
     def test_external_cli_unavailable_and_gemini_readiness(self):

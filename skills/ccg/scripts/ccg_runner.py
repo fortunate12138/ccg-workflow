@@ -27,7 +27,7 @@ import threading
 import time
 import urllib.parse
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 def _version() -> str:
@@ -67,6 +67,11 @@ def _env_path(name: str, default: Path) -> Path:
     return Path(_env_str(name, str(default))).expanduser().resolve()
 
 
+def _helium_model() -> str:
+    # Preserve an explicit legacy override (e.g. a pinned model ID) while trimming whitespace like other CCG_*_MODEL vars.
+    return _env_str("CCG_HELIUM_MODEL", _env_str("CCG_HYDROGEN_MODEL", "gemini-helium-high"))
+
+
 def _claude_sandbox_config() -> dict:
     """Only an explicit opt-in selects a path-mapping sandbox wrapper."""
     mapped = _env_str("CCG_CLAUDE_SANDBOX").lower() == "mapped"
@@ -87,7 +92,7 @@ TOPOLOGIES = {
     "antigravity": {
         "architect_lead": ["claude-cli", "swarm-opus", "carbon"],
         "backend_and_review": ["codex-cli", "swarm-neon"],
-        "frontend_and_context": ["carbon", "hydrogen"],
+        "frontend_and_context": ["carbon", "helium"],
     },
     "claude-code": {
         "architect_lead": ["host"],
@@ -118,7 +123,7 @@ DEFAULT_CLAUDE_CLI_MODEL = _env_str("CCG_CLAUDE_CLI_MODEL", "opus")
 DEFAULT_OPUS_MODEL = _env_str("CCG_OPUS_MODEL", "claude-opus-5-5-high")
 DEFAULT_CARBON_MODEL = _env_str("CCG_CARBON_MODEL", "gemini-4-carbon-high")
 DEFAULT_NEON_MODEL = _env_str("CCG_NEON_MODEL", "gemini-4-neon-high")
-DEFAULT_HYDROGEN_MODEL = _env_str("CCG_HYDROGEN_MODEL", "gemini-4-hydrogen-high")
+DEFAULT_HELIUM_MODEL = _helium_model()
 DEFAULT_GEMINI_API_MODEL = _env_str("CCG_GEMINI_API_MODEL", "gemini-4-neon")
 DEFAULT_GEMINI_API_REVIEW_MODEL = _env_str("CCG_GEMINI_API_REVIEW_MODEL", "gemini-4-neon")
 DEFAULT_GEMINI_API_PING_MODEL = _env_str("CCG_GEMINI_API_PING_MODEL", "gemini-3.5-flash-lite")
@@ -2297,7 +2302,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             "opus": DEFAULT_OPUS_MODEL,
             "carbon": DEFAULT_CARBON_MODEL,
             "neon": DEFAULT_NEON_MODEL,
-            "hydrogen": DEFAULT_HYDROGEN_MODEL,
+            "helium": DEFAULT_HELIUM_MODEL,
             "codex_default": detect_default_codex_model(),
             "gemini_api": DEFAULT_GEMINI_API_MODEL,
             "gemini_api_review": DEFAULT_GEMINI_API_REVIEW_MODEL,
@@ -2712,7 +2717,7 @@ def cmd_route(args: argparse.Namespace) -> int:
         "frontend_and_context": {
             "engine": frontend_engine,
             "selected": frontend_selected,
-            "fallback": DEFAULT_HYDROGEN_MODEL if antigravity else None,
+            "fallback": DEFAULT_HELIUM_MODEL if antigravity else None,
             **({"reason": lead_reason} if codex_offline else {}),
         },
     }

@@ -18,7 +18,7 @@
 
 | 宿主环境 | 主控架构与验收 (`architect_lead`) | 后端开发 (`backend`) | 交叉代码审查 (`review`) | 前端 UI 与长上下文 (`frontend_and_context`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Antigravity** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-review` → `reviewer-neon` Swarm | `gemini-4-carbon-high` → `gemini-4-hydrogen-high` |
+| **Antigravity** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-review` → `reviewer-neon` Swarm | `gemini-4-carbon-high` → `gemini-helium-high` |
 | **Claude Code** | `host`（Claude Code 宿主自身担任 Lead） | `codex-cli` → `gemini-api` → `host` | `codex-review` → `gemini-review` → `host` | `gemini-api`（生成草案+宿主落盘） → `host` |
 | **OpenAI Codex** | `claude-cli`（经 `claude-exec`） → `host`（Codex 自身） | `host`（Codex 宿主自身实现） | `claude-exec (read-only)` → `gemini-api` → `host` | `gemini-api`（生成草案+宿主落盘） → `host` |
 
@@ -122,7 +122,7 @@ $ccg 帮我重构订单状态机模块，补齐边界单元测试并做一次严
 所有配置项均可通过 `CCG_*` 环境变量按需调整（无需修改任何源码）：
 
 - **代理配置**：`CCG_PROXY="http://127.0.0.1:<port>"`（或设为 `off` 强制直连；未设置时自动读取 `~/.profile`，无硬编码端口）。
-- **模型覆盖**：`CCG_CLAUDE_CLI_MODEL`、`CCG_OPUS_MODEL`、`CCG_CARBON_MODEL`、`CCG_NEON_MODEL`、`CCG_CODEX_DEFAULT_MODEL`、`CCG_GEMINI_API_MODEL` 等。
+- **模型覆盖**：`CCG_CLAUDE_CLI_MODEL`、`CCG_OPUS_MODEL`、`CCG_CARBON_MODEL`、`CCG_NEON_MODEL`、`CCG_HELIUM_MODEL`、`CCG_CODEX_DEFAULT_MODEL`、`CCG_GEMINI_API_MODEL` 等。
 - **外部 Gemini 降级与可选安全策略**：
   - `CCG_ALLOW_EXTERNAL_GEMINI`：控制是否允许路由或降级到外部 `gemini-api` CLI（默认未设置遵循 Phase 2 决议 `off`/`review_only`/`all`；可设 `0`/`off`/`false` 完全禁用、`review_only` 仅审查可用、`1`/`on`/`true`/`all` 全部允许）；
   - `CCG_CODEX_ACCOUNT_GUARD=personal`（默认 `off`）：限制仅在个人 Codex 工作区下调用 Codex CLI；

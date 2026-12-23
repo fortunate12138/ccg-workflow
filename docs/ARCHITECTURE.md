@@ -62,7 +62,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- |
 | **`architect_lead`（主控架构与规划）** | `claude-cli` → `swarm-opus` (`claude-opus-5-5-high`) → `carbon` (`gemini-4-carbon-high`) | `host`（宿主自身直接担任 Tier 1 Lead，`next_fallback_model: null`） | `claude-cli`（经 `claude-exec`，就绪时） → `host`（Codex 自身规划） |
 | **`backend_and_review`（后端开发与交叉审查）** | `codex-cli` → `swarm-neon` (`gemini-4-neon-high`) | `codex-cli`（`codex-exec` / `codex-review`） → `gemini-api`（`gemini-exec` / `gemini-review`，配置 `GEMINI_API_KEY` 时） → `host` | **开发**：`host`（Codex 自写后端）<br>**审查**：`claude-cli`（`claude-exec --sandbox read-only`） → `gemini-api` → `host` |
-| **`frontend_and_context`（前端 UI 与长上下文）** | `carbon` / `hydrogen`（原生子智能体或 Swarm） | `gemini-api`（配置 Key 时生成草案并由宿主落盘验证） → `host` | `gemini-api`（生成草案并由宿主落盘验证） → `host` |
+| **`frontend_and_context`（前端 UI 与长上下文）** | `carbon` / `helium`（原生子智能体或 Swarm） | `gemini-api`（配置 Key 时生成草案并由宿主落盘验证） → `host` | `gemini-api`（生成草案并由宿主落盘验证） → `host` |
 
 > 注：在 `claude-code` 与 `codex` 宿主下，Antigravity 专属 Swarm 配额字段输出为 `null`、`quota_checked=false`；若传入 `--swarm-models-json` 会被自动忽略并记录 `warnings`。
 

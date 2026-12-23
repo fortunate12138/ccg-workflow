@@ -29,7 +29,7 @@ class RunnerConfigTests(RunnerCase):
         })
         self.assertEqual(config["models"], {
             "claude_cli": "opus", "opus": "claude-opus-5-5-high", "carbon": "gemini-4-carbon-high",
-            "neon": "gemini-4-neon-high", "hydrogen": "gemini-4-hydrogen-high",
+            "neon": "gemini-4-neon-high", "helium": "gemini-helium-high",
             "codex_default": "gpt-6.2-sol", "gemini_api": "gemini-4-neon",
             "gemini_api_review": "gemini-4-neon", "gemini_api_ping": "gemini-3.5-flash-lite",
         })
@@ -64,12 +64,12 @@ class RunnerConfigTests(RunnerCase):
         runner = self.home / "skills" / "ccg" / "scripts" / RUNNER.name
         runner.parent.mkdir(parents=True)
         shutil.copyfile(RUNNER, runner)
-        self.assertEqual(self.cli("--version", runner=runner), "1.3.0")
+        self.assertEqual(self.cli("--version", runner=runner), "1.4.0")
         manifest = self.home / "plugin.json"
         manifest.write_text('{"version":"9.8.7"}', encoding="utf-8")
         self.assertEqual(self.cli("--version", runner=runner), "9.8.7")
         manifest.write_text("invalid", encoding="utf-8")
-        self.assertEqual(self.config(runner=runner)["version"], "1.3.0")
+        self.assertEqual(self.config(runner=runner)["version"], "1.4.0")
 
     def test_ide_protection_and_scratch_overrides(self):
         base = self.home / "custom"
@@ -212,6 +212,37 @@ class RunnerConfigTests(RunnerCase):
         cfg.write_text('# [example]\nmodel = "top"\n[profiles.work]\nmodel = "nested"\n', encoding="utf-8")
         self.assertEqual(self.config(env=env)["models"]["codex_default"], "top")
 
+    def test_helium_model_accepts_legacy_hydrogen_variable(self):
+        for env, expected in (
+            ({}, "gemini-helium-high"),
+            ({"CCG_HYDROGEN_MODEL": "legacy"}, "legacy"),
+            ({"CCG_HELIUM_MODEL": "new", "CCG_HYDROGEN_MODEL": "legacy"}, "new"),
+            ({"CCG_HELIUM_MODEL": " ", "CCG_HYDROGEN_MODEL": "legacy"}, "legacy"),
+            ({"CCG_HELIUM_MODEL": "", "CCG_HYDROGEN_MODEL": " legacy "}, "legacy"),
+            ({"CCG_HELIUM_MODEL": " ", "CCG_HYDROGEN_MODEL": "\t "}, "gemini-helium-high"),
+            ({"CCG_HYDROGEN_MODEL": ""}, "gemini-helium-high"),
+        ):
+            with self.subTest(env=env):
+                models = self.config(env=env)["models"]
+                self.assertEqual(models["helium"], expected)
+                self.assertNotIn("hydrogen", models)
+                route = self.data("route", "--harness", "antigravity", env=env)
+                self.assertEqual(route["frontend_and_context"]["fallback"], expected)
+                self.assertEqual(route["topology"]["frontend_and_context"], ["carbon", "helium"])
+                self.assertNotIn("hydrogen", json.dumps(route))
+
+    def test_explicit_hydrogen_id_is_preserved_without_warnings(self):
+        model = "gemini-4-hydrogen-high"
+        env = {"CCG_HYDROGEN_MODEL": model}
+        config = self.run_cli("config", "--json", env=env)
+        route = self.run_cli("route", "--harness", "antigravity", env=env)
+        self.assertEqual(config.stderr, "")
+        self.assertEqual(route.stderr, "")
+        self.assertEqual(json.loads(config.stdout)["models"]["helium"], model)
+        routing = json.loads(route.stdout)
+        self.assertEqual(routing["frontend_and_context"]["fallback"], model)
+        self.assertEqual(routing["topology"]["frontend_and_context"], ["carbon", "helium"])
+
     @POSIX_STUBS
     def test_model_overrides_and_cli_priority(self):
         self.account()
@@ -224,7 +255,7 @@ class RunnerConfigTests(RunnerCase):
         self.assertEqual(lead["priority_chain"], ["claude-cli", "flag", models["carbon"]])
         self.assertEqual(route["backend_and_review"]["fallback"], models["neon"])
         self.assertEqual(route["backend_and_review"]["selected"], models["codex_default"])
-        self.assertEqual(route["frontend_and_context"]["fallback"], models["hydrogen"])
+        self.assertEqual(route["frontend_and_context"]["fallback"], models["helium"])
         args = ("--task-id", "test", "--prompt", "test")
         self.data("codex-exec", *args, env=env)
         self.assertIn(models["codex_default"], self.child_args("codex"))

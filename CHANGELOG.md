@@ -2,6 +2,16 @@
 
 本项目的所有重要版本变更均记录在此文件中。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
+## [1.4.0] - 2026-12-23
+
+### 新增（Added）
+- 可用 `CCG_HELIUM_MODEL` 指定 Antigravity 前端与长上下文角色的备用模型。新变量优先于已弃用的别名 `CCG_HYDROGEN_MODEL`。两者的空串或纯空白值都视为未设置。
+
+### 变更（Changed）
+- 前端备用模型从 `gemini-4-hydrogen-high` 改为 `gemini-helium-high`，`route` 中的备用角色名改为 `helium`。Carbon 仍是首选模型。
+- 如果只设置了旧变量，Runner 会原样使用它的值，不打印弃用警告。例如，设置过 `CCG_HYDROGEN_MODEL=gemini-4-hydrogen-high` 的用户仍会使用 Hydrogen。取消该设置即可使用新默认值。
+- `config --json` 将 `models.hydrogen` 改名为 `models.helium`，不再输出旧键。读取该字段的脚本需要同步更新。
+
 ## [1.3.0] - 2026-12-23
 
 首个公开发布的开源版本，实现 **Antigravity + Claude Code + OpenAI Codex** 三端宿主全面兼容与零硬编码可移植化。

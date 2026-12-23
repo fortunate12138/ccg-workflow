@@ -61,7 +61,7 @@ jobs:
           assert not ag["logo"].startswith(("/", "http")) and len(ag["suggestedPrompts"]) <= 3
           versions = {ag["version"], cc["version"], cm["plugins"][0]["version"],
                       cx["version"], am["plugins"][0]["version"]}
-          assert versions == {"1.3.0"}, versions
+          assert versions == {"1.4.0"}, versions
           assert cm["plugins"][0]["source"] == "./"
           assert cx["skills"].rstrip("/") == "./skills"
           print("manifests OK")

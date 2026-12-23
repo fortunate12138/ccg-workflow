@@ -6,7 +6,7 @@
   "plugins": [
     {
       "name": "ccg-workflow",
-      "version": "1.3.0",
+      "version": "1.4.0",
       "description": "Multi-model /ccg workflow for Antigravity, Claude Code & Codex with automatic failover, disk checkpoints, and cross-review.",
       "source": {
         "source": "local",

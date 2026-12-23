@@ -53,13 +53,13 @@ Harness topology guides: [harness-antigravity.md](./references/harness-antigravi
 
 ## Roles & 3-Tier Automatic Downgrade Matrix (Antigravity Host)
 
-*(All default model IDs below can be overridden via environment variables: `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_HYDROGEN_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, `CCG_GEMINI_API_MODEL`, `CCG_GEMINI_API_REVIEW_MODEL`.)*
+*(All default model IDs below can be overridden via environment variables: `CCG_CLAUDE_CLI_MODEL`, `CCG_OPUS_MODEL`, `CCG_CARBON_MODEL`, `CCG_NEON_MODEL`, `CCG_HELIUM_MODEL`, `CCG_CODEX_DEFAULT_MODEL`, `CCG_GEMINI_API_MODEL`, `CCG_GEMINI_API_REVIEW_MODEL`.)*
 
 | Role | Tier 1 (Primary) | Tier 2 (First Fallback) | Tier 3 (Final Fallback) | Trigger |
 | :--- | :--- | :--- | :--- | :--- |
 | **Lead Architect (`C`)** | **Local Claude Code CLI** (`claude-cli` via `ccg_runner.py claude-exec`) | **Antigravity Claude Opus 5.5** (`claude-opus-5-5-high` via Swarm) | **Gemini 4 Carbon** (`gemini-4-carbon-high`) | Tier 1→2 on `claude-exec` exit `42` / cooldown / not logged in; Tier 2→3 on Opus `quota_remaining == "0%"` (no credits) or `[quota]` error |
 | **Backend & Cross-Review (`C`)** | **Codex CLI** (`gpt-6.2-sol` / `gpt-6.2-astra`) | **Gemini 4 Neon** (`gemini-4-neon-high` Swarm worker) | — | `ccg_runner.py` exit code `42` (`quota_exhausted: true`) or cooldown/unavailable |
-| **Frontend & Context (`G`)** | `gemini-4-carbon-high` / `self` / `research` / `browser` | `gemini-4-hydrogen-high` | — | Disjoint UI files, multimodal/visual checks |
+| **Frontend & Context (`G`)** | `gemini-4-carbon-high` / `self` / `research` / `browser` | `gemini-helium-high` | — | Disjoint UI files, multimodal/visual checks |
 | **Web / API Offload (`gemini-web` → `gemini-api` CLI)** | **`gemini-web`** (`run-task` Task 模式优先 / `run-research`) | **`gemini-api` CLI** (`ccg_runner.py gemini-exec` / `gemini-review`，官方 `GEMINI_API_KEY` 自动兜底) | **`gemini-browser`** (`ask_gemini_web`) → Antigravity / `ext-worker` | Optional offloading for task briefs (出任务书), Deep Research, long-context analysis, frontend/complex code drafts, multimodal inspection, and cross-review (no disk edits; main/Codex/Claude applies & tests) |
 
 ---

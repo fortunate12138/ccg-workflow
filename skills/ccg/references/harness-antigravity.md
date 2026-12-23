@@ -17,7 +17,7 @@ This document summarizes the Antigravity-native execution topology for `/ccg`. F
 | :--- | :--- | :--- | :--- | :--- |
 | **`architect_lead`** | `claude-cli` (`ccg_runner.py claude-exec`) | `swarm-opus` (`claude-opus-5-5-high` Swarm `architect` worker) | `carbon` (`gemini-4-carbon-high` via `swarm{action:"model"}` or main session) | Live Antigravity quotas checked via `swarm{action:"models", all:true}` + `route --swarm-models-json` |
 | **`backend_and_review`** | `codex-cli` (`codex-exec` / `codex-review`) | `swarm-neon` (`gemini-4-neon-high` Swarm worker) | — | Automatic failover on `exit 42` (`fallback_engine="swarm-neon"`) using `fallback_prompt_file` |
-| **`frontend_and_context`** | `carbon` (`gemini-4-carbon-high` / `invoke_subagent`) | `hydrogen` (`gemini-4-hydrogen-high`) | — | Parallel UI & multimodal tasks on strictly disjoint files |
+| **`frontend_and_context`** | `carbon` (`gemini-4-carbon-high` / `invoke_subagent`) | `helium` (`gemini-helium-high`) | — | Parallel UI & multimodal tasks on strictly disjoint files |
 
 ## 3. Antigravity-Specific Primitives
 
