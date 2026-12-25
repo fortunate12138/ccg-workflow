@@ -119,3 +119,41 @@ Use when the user approves external Gemini offloading in `/ccg` (remember: Web M
   > 请严格按照以下接口契约和文件清单，生成完整、可直接落盘的源码实现（标注每个目标文件路径），覆盖 loading/empty/error 边界状态。不要省略关键逻辑，不要虚构未定义的后端字段。
 - **Independent Cross-Review (交叉 Review)**:
   > 请对照 `.ccg/plan.md` 契约审查以下 `git diff`，按 Critical / Major / Minor 分级指出接口不一致、边界条件缺陷、并发/安全隐患与测试遗漏，并给出 `APPROVE` 或 `REQUEST_CHANGES` 结论。
+
+---
+
+## 6. Pure English Prompt & Translation/Generalization Template (`redact` Mode)
+
+When `CCG_CLAUDE_ISOLATION_GUARD=redact` or `--claude-policy redact` is active, use `ccg_runner.py english prepare|commit` to keep `.ccg/goal.en.md`, `.ccg/decisions.en.md`, and `resume_<id>_prompt.en.txt` synchronized with the Chinese originals (`.ccg/decisions.md` stays intact for the user and Codex). Send **only** the English paraphrase to Claude without attaching original Chinese text (keep required exact paths or UI literals inside backticks; Claude still replies in Simplified Chinese).
+
+### 6.1 Coordinator Translation & Generalization Rules
+1. **Faithful Translation**: Translate requirements, constraints, steps, and tone faithfully without adding or omitting details. Put any coordinator-derived hypotheses or context in a separate `Coordinator context` section.
+2. **Vendors & Regions**: Write real vendor names and region names by default. Only when the user asks to withhold them, describe them with neutral categories and mark `vendor withheld` or `region withheld`. **NEVER substitute another vendor or another country (including US counterpart products).**
+3. **Proprietary Contracts**: When proprietary SDKs, signatures, payloads, APIs, or error codes are involved, keep the real names and exact contracts — never swap in incompatible alternatives (e.g., `boto3`).
+4. **Operational Constraints**: When compliance, filing (备案), network reachability, mirror registries, or latency affect the architecture, state them truthfully; if the user declines to disclose them, note `该信息已隐去，结论可能受影响` (and state in English that the constraint is withheld and conclusions may be affected).
+5. **Stand-in IPs**: Preserve every synthetic stand-in (`198.51.100.x`, `203.0.113.x`, `192.0.2.x`, `10.254.x.y`, `2001:db8:cc00::x`, `fdcc:cc00::x`, `fe80::cc00:x`, `ccgv-hNNN.example.net`, `CCGV_*`) verbatim with exact count parity. Always describe stand-in IPs as **IANA RFC 5737 / RFC 3849 documentation-reserved ranges and synthetic private subnets**, never as any country's IPs.
+6. **Honest Open-Source Boundary**: Open-source `redact` protects prompts and injected briefs only (`workspace_files: "unprotected"`); use `--sandbox read-only` whenever prompt replacements occur (write mode with replacements hard-stops with `exit 45` / `action="USE_READ_ONLY_OR_DISABLE_REDACTION"`).
+
+### 6.2 `english commit` JSON Payload & Prompt Skeleton
+
+```json
+{
+  "entries": [
+    {
+      "id": "decisions:1",
+      "source_hash": "<sha256 from english prepare>",
+      "english_text": "## User Decision\n- Keep the exact proprietary SDK contract unchanged.\n- Cloud provider details are neutral (vendor withheld; region withheld).\n\nCoordinator context:\n- Target host stand-in 198.51.100.101 (IANA RFC 5737) is referenced in the prompt only."
+    }
+  ]
+}
+```
+
+Runner automatically appends the fixed stand-in notice (plus the disk-unredacted notice in `--sandbox read-only` mode) to every redacted `claude-exec` prompt:
+
+```text
+Some identifiers were replaced before this prompt reached you. Addresses in
+the listed ranges and ccgv-h* hosts are synthetic stand-ins; CCGV_* tokens are
+opaque. Keep them unchanged and do not create new ones. Vendor or region
+details may be withheld; ask if they affect the answer.
+Reply in Simplified Chinese.
+```

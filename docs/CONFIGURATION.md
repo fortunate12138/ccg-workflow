@@ -42,8 +42,10 @@ python3 skills/ccg/scripts/ccg_runner.py --version
 | `CCG_CODEX_ACCOUNT_GUARD` | `off` | 可选 Codex 个人账号策略：`off`（默认关闭）\| `personal`（开启后校验 `${CODEX_HOME:-~/.codex}/auth.json` 为 `plus`/`pro`/`free` 个人工作区，拦截 `business`/`team`/`enterprise`/`edu` 企业工作区并自动降级）。 |
 | `CCG_CODEX_ALLOWED_EMAILS` | 空 | 当 `CCG_CODEX_ACCOUNT_GUARD=personal` 时生效：逗号分隔的允许账号邮箱白名单（如 `you@example.com`）。 |
 | `CCG_CODEX_POLICY_FILE` | `${CODEX_HOME:-~/.codex}/ccg_personal_policy.json` | 当 `CCG_CODEX_ACCOUNT_GUARD=personal` 时生效：个人邮箱白名单 JSON 文件路径（格式见 [`examples/ccg_personal_policy.example.json`](../examples/ccg_personal_policy.example.json)）。 |
-| `CCG_CLAUDE_ISOLATION_GUARD` | `off` | 可选 Claude CLI 基础设施信息隔离 Guard：`off`（默认关闭）\| `on`（开启后自动扫描目标与提示词中的非回环 IP、SSH/SCP、`.cn` 域名及国内云基础设施关键词，命中时在 `claude-exec` 前以退出码 `44` 拦截并分流至 Gemini/宿主）。注：显式传入 `--isolate-claude` 参数时始终生效。 |
+| `CCG_CLAUDE_ISOLATION_GUARD` | `off` | 可选 Claude CLI 基础设施隔离与提示词脱敏 Guard：`off`（默认关闭）\| `on`（开启后扫描目标与提示词中的非回环 IP、SSH/SCP、`.cn` 域名及国内云基础设施关键词，命中时以退出码 `44` 拦截并分流至 Gemini/宿主）\| `redact`（开源版**仅脱敏提示词与自动注入内容**，工作区磁盘文件保持原值 `workspace_files: "unprotected"`；配合 `english prepare\|commit` 维护纯英文 Brief；有替换且处于 `workspace-write` 时以退出码 `45` 硬停防污染）。`route` / `init` / `claude-exec` 可通过 `--claude-policy off\|on\|redact\|isolate` 按次覆盖；显式 `--isolate-claude` 始终优先（与 `--claude-policy off\|redact` 冲突时返回 `exit 44`）；已有 `claude_cli_isolated` 锁仅在显式传 `--claude-policy redact` 时清除。 |
 | `CCG_ISOLATION_PATTERNS_FILE` | 未设置 | 当 `CCG_CLAUDE_ISOLATION_GUARD=on` 时，可指定自定义正则规则文件路径（每行一条正则表达式，追加到内置隔离规则之后）。 |
+| `CCG_REDACTION_STATE_DIR` | POSIX：`${XDG_STATE_HOME:-~/.local/state}/ccg-workflow/redaction`<br>Windows：`%LOCALAPPDATA%\ccg-workflow\redaction` | `redact` 模式下映射库目录，按工作区路径 SHA-256 存为 `<workdir-hash>.json`（附带 `.lock` 锁文件）。必须位于工作区之外且不可为符号链接（否则 `exit 45` `unsafe_vault_path`）。POSIX 上自动将专用目录设为 `0700`、映射文件设为 `0600`；Windows 存于用户 `LOCALAPPDATA` 目录，**不保证 POSIX 权限**。启动 `claude` 时自动从子进程环境中剥离本变量。 |
+| `CCG_VAULT_FILE` | 未设置 | 可选：显式覆盖单个脱敏映射库 JSON 文件路径（优先于 `CCG_REDACTION_STATE_DIR`）。同样必须位于工作区之外且不可为符号链接，并在启动 `claude` 时从子进程环境中剥离。 |
 | `CCG_SHOW_EMAIL` | `0` | `route` / `doctor` / 状态记录中是否展示明文邮箱：`0`（默认掩码为 `a***@example.com`）\| `1`（显示完整邮箱）。 |
 | `CCG_CLAUDE_WRITE_PERMISSION_MODE` | `bypassPermissions` | `claude-exec --sandbox workspace-write` 传给 Claude CLI 的默认 `--permission-mode`（可改为 `acceptEdits` 等更严格模式，详见 [`SECURITY.md`](../SECURITY.md)）。 |
 | `CCG_CLAUDE_PROBE_TIMEOUT_SCALE` | `1.0` | Claude CLI `--version`（基准 15s）与登录态探测（基准 25s，均自动重试 1 次）的浮点超时倍率（慢速容器或远程挂载环境下可适当调大，如 `2.0`）。 |
@@ -66,15 +68,38 @@ python3 skills/ccg/scripts/ccg_runner.py --version
 
 `python3 skills/ccg/scripts/ccg_runner.py config --json [--harness <H>]` 返回如下顶层 JSON 键，便于排障或自动化脚本消费：
 
-- `version`：当前插件/Runner 版本号（如 `"1.4.1"`）。
+- `version`：当前插件/Runner 版本号（如 `"1.5.0"`）。
 - `harness` / `harness_reason`：生效的宿主（`antigravity` \| `claude-code` \| `codex`）及判定来源（`flag` / `env:CCG_HARNESS` / `state` / 环境标记 / `default`）。
-- `paths`：`{scratch_dir, ide_install_dir, gemini_api_env_file, codex_policy_file}`。
+- `paths`：`{scratch_dir, ide_install_dir, gemini_api_env_file, codex_policy_file}`（当设置了 `CCG_CLAUDE_ISOLATION_GUARD`、`CCG_REDACTION_STATE_DIR` 或 `CCG_VAULT_FILE` 任一变量时，还会包含 `paths.redaction_state_dir` 以及顶层 `claude_isolation_guard` 与 `redaction_state_dir`）。
 - `proxy`：解析生效的代理地址（未启用时为 `null`）。
 - `models`：各角色与子命令当前生效的模型映射。Antigravity 的 `route` 输出中，`frontend_and_context.fallback` 与 `models.helium` 的值相同。
-- `guards`：`{"codex_account": "off"|"personal", "claude_isolation": "off"|"on", "allow_external_gemini": "auto"|"off"|"review_only"|"all"}`。
+- `guards`：`{"codex_account": "off"|"personal", "claude_isolation": "off"|"on"|"redact", "allow_external_gemini": "auto"|"off"|"review_only"|"all"}`。
 - `show_email`：布尔值，是否明文显示邮箱。
 - `claude_write_permission_mode`：`claude-exec` 写模式权限配置。
 - `claude_sandbox`：Claude 沙箱包装器配置块（当前生效的 `mode`、`workspace`、`refs_root`、`readonly_tools`、`write_tools`、`file_tools`、`ro_env`、`deny_file` 等）。
 - `binaries`：`{"claude": ..., "codex": ..., "gemini_api": ...}` 可执行文件探测路径。
 
-此外，`doctor` 子命令的 `claude_cli` 对象包含 `sandbox`（`"direct"` \| `"mapped"`）与 `file_tools_enabled`；`claude-exec` 的 JSON 结果与任务报告均包含 `claude_sandbox{mode, workspace, workspace_access, refs, requested_tools, init_tools}` 与从流式初始化事件采集的 `init_tools` 列表。
+此外，`doctor` 子命令的 `claude_cli` 对象包含 `sandbox`（`"direct"` \| `"mapped"`）与 `file_tools_enabled`；`claude-exec` 的 JSON 结果与任务报告均包含 `claude_sandbox{mode, workspace, workspace_access, refs, requested_tools, init_tools}` 与从流式初始化事件采集的 `init_tools` 列表；在 `redact` 模式下，`claude-exec` 还会返回 `redaction{"scope":"prompt","workspace_files":"unprotected","replacements":N,"counts":{...},"unresolved":[...],"standin_ranges":[...],"generation":G,"quoted_cjk_literals":[...]}`。
+
+---
+
+## `english prepare|commit` 与 `--claude-policy` 用法
+
+在启用 `CCG_CLAUDE_ISOLATION_GUARD=redact` 或 `--claude-policy redact` 时，Runner 要求 `.ccg/goal.md`、`.ccg/decisions.md` 及对应 `resume_*_prompt.txt` 存在同步的纯英文译本（`.ccg/goal.en.md`、`.ccg/decisions.en.md`、`resume_<id>_prompt.en.txt`），可通过以下子命令维护：
+
+```bash
+# 1. 按条目脱敏并列出缺失或过期的条目（仅输出未同步条目，含 id / kind / source_hash / redacted_text / expected_standins）
+python3 skills/ccg/scripts/ccg_runner.py english prepare --workdir /path/to/project [--task-id <id>] [--add-dir <dir>] --json
+
+# 2. 校验英文译文并原子写入 *.en.md / *.en.txt（支持 --input-file 或 --input-json）
+python3 skills/ccg/scripts/ccg_runner.py english commit --workdir /path/to/project --input-json '{"entries":[{"id":"decisions:1","source_hash":"<sha256>","english_text":"..."}]}' --json
+
+# 3. 按次切换策略（route / init / claude-exec 均支持 --claude-policy off|on|redact|isolate）
+python3 skills/ccg/scripts/ccg_runner.py route --workdir /path/to/project --claude-policy redact
+python3 skills/ccg/scripts/ccg_runner.py claude-exec --workdir /path/to/project --task-id audit --sandbox read-only --claude-policy redact --prompt "Review the architecture."
+```
+
+- **权限与安全说明**：
+  - 映射库位于工作区外部目录（`CCG_REDACTION_STATE_DIR`），POSIX 环境自动执行 `0700`（专用目录）与 `0600`（映射 JSON 文件）；Windows 使用用户目录（`%LOCALAPPDATA%\ccg-workflow\redaction`），**不保证 POSIX 权限**。
+  - 若 `claude-exec` 处于 `redact` 模式且 `decisions.en.md` / `goal.en.md` / `resume_*_prompt.en.txt` 缺失、哈希过期、正文含非代码区中日韩字符、替身种类/次数不匹配或夹带未脱敏敏感信息，将以退出码 **`45`**（`action="UPDATE_ENGLISH_BRIEF_AND_RETRY"`）拦截，绝不回退发送中文原稿。
+  - 若 `redact` 模式下发生至少一处替换且使用 `--sandbox workspace-write`，将以退出码 **`45`**（`reason="redacted_workspace_write"`、`action="USE_READ_ONLY_OR_DISABLE_REDACTION"`）硬停；只读模式（`--sandbox read-only`）或零替换场景下可正常运行。

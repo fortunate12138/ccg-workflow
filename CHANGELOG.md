@@ -2,6 +2,26 @@
 
 本项目的所有重要版本变更均记录在此文件中。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
+## [1.5.0] - 2026-12-24
+
+### 新增（Added）
+- **可选提示词脱敏模式（`CCG_CLAUDE_ISOLATION_GUARD=redact` / `--claude-policy redact`）**：
+  - 在 `route`、`init`、`claude-exec` 上新增 `--claude-policy off|on|redact|isolate`，并扩展 `CCG_CLAUDE_ISOLATION_GUARD` 支持 `off`（默认）\| `on` \| `redact`。
+  - 使用 IANA **RFC 5737**（`198.51.100.101-254`、`203.0.113.101-254`、`192.0.2.101-254`）、**RFC 3849**（`2001:db8:cc00::/112`）文档保留地址段，以及合成私网段 `10.254.0.0/16`（按 `/24` 保留末段）、`fdcc:cc00::/112`、`fe80::cc00:0/112`、`ccgv-hNNN.example.net`、`CCGV_NET_NNN`、`CCGV_SECRET_NNN`（仅存 SHA-256 摘要且永不还原）与个人信息占位符，对发送给 `claude-exec` 的提示词及自动注入内容做单次扫描脱敏，并在回传响应时单次还原非密钥替身；分配前扫描提示词、`.ccg/`、工作区与 `--add-dir` 目录以规避字面冲突，冲突升级代次时对旧会话返回 `exit 45`（`vault_generation_changed` / `action="START_NEW_CLAUDE_SESSION"`）。
+  - 映射库持久化于工作区外的状态目录（`CCG_REDACTION_STATE_DIR`，POSIX 默认 `${XDG_STATE_HOME:-~/.local/state}/ccg-workflow/redaction/<workdir-hash>.json`，目录 `0700` / 文件 `0600`；Windows 默认 `%LOCALAPPDATA%\ccg-workflow\redaction\<workdir-hash>.json`，不保证 POSIX 权限；支持 `CCG_VAULT_FILE` 覆盖），并在启动子进程 `claude` 时剥离映射库路径与非白名单中含敏感值的环境变量（为保证子进程可运行，基础系统、运行时与网络环境变量白名单如 `HOME`、`PATH`、`HTTPS_PROXY` 等会原样保留；若代理 URL 自身包含账号密码，不在自动剥离范围内）。
+- **纯英文提示词同步子命令（`ccg_runner.py english prepare|commit`）**：
+  - `english prepare [--task-id ID]` 按条目脱敏 `.ccg/goal.md`、`.ccg/decisions.md` 与 `resume_*_prompt.txt`，仅输出缺失或过期的 `{id, kind, source_hash, redacted_text, expected_standins}`。
+  - `english commit (--input-file PATH | --input-json JSON)` 校验译文无正文 CJK 字符（代码片段/反引号字面量除外并记录在 `quoted_cjk_literals`）、合成替身种类与次数完全匹配、无新增域名且无未脱敏敏感信息后，原子写入 `.ccg/goal.en.md`、`.ccg/decisions.en.md` 与 `resume_<id>_prompt.en.txt`。`decisions.md` 保留原文供用户和 Codex 使用；Claude 仍以简体中文回复。
+  - 译文缺失、过期或校验失败时以 **`exit 45`**（`action="UPDATE_ENGLISH_BRIEF_AND_RETRY"`）拦截，不启动 `claude`，不改发中文，也不触发 `exit 42` 降级。
+- **写模式防污染硬停守卫与诚实边界上报（`exit 45`）**：
+  - 开源版 `redact` 仅保护提示词与自动注入内容，不包含容器文件系统隔离，JSON 输出固定上报 `redaction={"scope":"prompt","workspace_files":"unprotected","replacements":N,...}`。
+  - 当 `replacements > 0` 且处于 `--sandbox workspace-write` 时，在启动 `claude` 前以 **`exit 45`**（`reason="redacted_workspace_write"`、`action="USE_READ_ONLY_OR_DISABLE_REDACTION"`）硬停，防止将合成替身写回真实代码；无替换（`replacements == 0`）时允许写模式继续；`--sandbox read-only` 允许运行并在提示词中附加工作区磁盘文件保持原值、未脱敏的明确提示。
+
+### 变更（Changed）
+- **完全向后兼容 `off` 与 `on`**：默认仍为 `CCG_CLAUDE_ISOLATION_GUARD=off`（不启用脱敏或英文 Brief 校验）；`on` 行为保持不变（继续以 `exit 44` 隔离分流）；显式 `--isolate-claude` 始终优先于环境变量，与 `--claude-policy off|redact` 冲突时返回 `exit 44`（`reason="conflicting_claude_policy"`、`action="CORRECT_ARGUMENTS_AND_RETRY"`）；旧工作流中已锁定的 `claude_cli_isolated` 仅在显式传入 `--claude-policy redact` 时清除。
+- **翻译与中性泛化规范**：在 `SKILL.md`、`rules/AGENTS.md` 与 `references/templates.md` 中明确纯英文提示词转述规则——忠实翻译原意、主控推断单列 `Coordinator context`、厂商/区域默认照实写（用户要求隐去时标注 `vendor withheld` / `region withheld`，严禁替换为另一家厂商或另一个国家/美国对应产品）、专有 SDK/API/签名/错误码保持真实契约、合规/备案/网络/镜像/时延影响如实说明或显式标注已隐去且可能影响结论。
+- 同步五份三端插件/市场清单、安装器、CI 与配置文档版本号至 `1.5.0`，并在 `SECURITY.md` 支持版本表中新增 `1.5.x`。
+
 ## [1.4.1] - 2026-12-23
 
 ### 修复（Fixed）

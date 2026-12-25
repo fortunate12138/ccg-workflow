@@ -64,12 +64,12 @@ class RunnerConfigTests(RunnerCase):
         runner = self.home / "skills" / "ccg" / "scripts" / RUNNER.name
         runner.parent.mkdir(parents=True)
         shutil.copyfile(RUNNER, runner)
-        self.assertEqual(self.cli("--version", runner=runner), "1.4.1")
+        self.assertEqual(self.cli("--version", runner=runner), "1.5.0")
         manifest = self.home / "plugin.json"
         manifest.write_text('{"version":"9.8.7"}', encoding="utf-8")
         self.assertEqual(self.cli("--version", runner=runner), "9.8.7")
         manifest.write_text("invalid", encoding="utf-8")
-        self.assertEqual(self.config(runner=runner)["version"], "1.4.1")
+        self.assertEqual(self.config(runner=runner)["version"], "1.5.0")
 
     def test_ide_protection_and_scratch_overrides(self):
         base = self.home / "custom"

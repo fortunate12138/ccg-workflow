@@ -12,8 +12,11 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+from collections import Counter
+from contextlib import contextmanager
 import datetime as dt
 from fnmatch import fnmatchcase
+import hashlib
 import ipaddress
 import json
 import math
@@ -28,7 +31,12 @@ import threading
 import time
 import urllib.parse
 
-__version__ = "1.4.1"
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+__version__ = "1.5.0"
 
 
 def _version() -> str:
@@ -119,6 +127,7 @@ CODEX_HOME = _env_path("CODEX_HOME", Path.home() / ".codex")
 EXIT_QUOTA_EXHAUSTED = 42
 EXIT_NEEDS_USER_DECISION = 43
 EXIT_CN_POLICY_GEMINI_ONLY = 44
+EXIT_REDACTION_FAILED = 45
 DEFAULT_CLAUDE_CLI_ENGINE = "claude-cli"
 DEFAULT_CLAUDE_CLI_MODEL = _env_str("CCG_CLAUDE_CLI_MODEL", "opus")
 DEFAULT_OPUS_MODEL = _env_str("CCG_OPUS_MODEL", "claude-opus-5-5-high")
@@ -136,6 +145,8 @@ CLAUDE_VERSION_PROBE_TIMEOUT = 15
 CLAUDE_AUTH_PROBE_TIMEOUT = 25
 CODEX_ACCOUNT_GUARD = "personal" if _env_str("CCG_CODEX_ACCOUNT_GUARD").lower() == "personal" else "off"
 CLAUDE_ISOLATION_GUARD = "on" if _env_bool("CCG_CLAUDE_ISOLATION_GUARD") else "off"
+if _env_str("CCG_CLAUDE_ISOLATION_GUARD").lower() == "redact":
+    CLAUDE_ISOLATION_GUARD = "redact"
 SHOW_EMAIL = _env_str("CCG_SHOW_EMAIL") == "1"
 DEFAULT_CLAUDE_STREAM_IDLE_TIMEOUT_MS = 360000
 DEFAULT_CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS = 360000
@@ -1478,16 +1489,22 @@ def _check_claude_isolation_policy(
     workdir: Path,
     *extra_texts: str | None,
     force_isolate: bool = False,
+    policy: str | None = None,
     sanitized_consult: bool = False,
 ) -> tuple[bool, list[str]]:
     """Apply the optional Claude CLI infrastructure isolation guard."""
     triggers: list[str] = []
-    if force_isolate:
+    if force_isolate or policy == "isolate":
         triggers.append("flag:--isolate-claude")
 
-    _, state = _try_load_state(workdir)
+    state_path, state = _try_load_state(workdir)
     locked = state and (state.get("claude_cli_isolated") or state.get("cn_gemini_only"))
-    if CLAUDE_ISOLATION_GUARD == "off":
+    if policy == "redact" and state and (locked or state.get("cn_policy_triggers")):
+        state.update(claude_cli_isolated=False, cn_policy_triggers=[])
+        state.pop("cn_gemini_only", None)
+        atomic_write_json(state_path, state)
+        locked = False
+    if (policy or CLAUDE_ISOLATION_GUARD) != "on":
         if locked:
             triggers.append("workflow_state:claude_cli_isolated")
         return bool(triggers), triggers
@@ -1759,13 +1776,15 @@ def _append_decisions_md(ccg_dir: Path, heading: str, body_lines: list[str]) -> 
     return dec_md
 
 
-def _inject_ccg_protocol_and_decisions(prompt: str, ccg_dir: Path, is_resume: bool, harness: str) -> str:
+def _inject_ccg_protocol_and_decisions(
+    prompt: str, ccg_dir: Path, is_resume: bool, harness: str, *, english: bool = False,
+) -> str:
     """Inject shared .ccg/decisions.md constraints and escalation protocol into fresh CLI prompts."""
     if is_resume:
         return prompt
     parts = [prompt.rstrip()]
     dec_md = ccg_dir / "decisions.md"
-    if dec_md.exists():
+    if not english and dec_md.exists():
         content = dec_md.read_text(encoding="utf-8", errors="ignore").strip()
         if content:
             if len(content) > 8000:
@@ -1776,7 +1795,8 @@ def _inject_ccg_protocol_and_decisions(prompt: str, ccg_dir: Path, is_resume: bo
     if "<CCG_DECISION>" not in prompt:
         coordinator = ("Antigravity can ask the user via `ask_question`"
                        if harness == "antigravity" else "the host can ask the user in chat")
-        parts.append(CCG_ESCALATION_PROTOCOL_NOTE.replace("{coordinator}", coordinator))
+        note = CCG_ESCALATION_PROTOCOL_NOTE.replace("{coordinator}", coordinator)
+        parts.append(note.replace(" (简体中文)", "") if english else note)
     return "\n\n---\n\n".join(parts) + "\n"
 
 
@@ -1863,12 +1883,15 @@ def _handle_cli_btw_and_decision(
 
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically write JSON via temp file + os.replace to prevent corruption."""
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
+            fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
@@ -2057,8 +2080,8 @@ def find_codex_binary(workdir: Path | None = None) -> tuple[str, str]:
     return _find_cli_binary("codex", "CCG_CODEX_BIN", ["/usr/lib/chatgpt/resources/codex"], workdir)
 
 
-def find_claude_binary(workdir: Path | None = None) -> tuple[str, str]:
-    return _find_cli_binary("claude", "CCG_CLAUDE_BIN", [], workdir)
+def find_claude_binary(workdir: Path | None = None, *, probe_env: dict | None = None) -> tuple[str, str]:
+    return _find_cli_binary("claude", "CCG_CLAUDE_BIN", [], workdir, probe_env=probe_env)
 
 
 def _run_claude_probe(
@@ -2084,6 +2107,7 @@ def _run_claude_probe(
 
 def _find_cli_binary(
     name: str, variable: str, system_paths: list[str], workdir: Path | None = None,
+    *, probe_env: dict | None = None,
 ) -> tuple[str, str]:
     """Use an explicit override or select the highest-version executable on this system."""
     override = _binary_override(variable, workdir=workdir)
@@ -2109,7 +2133,7 @@ def _find_cli_binary(
         try:
             cmd = [str(p), "--version"]
             if name == "claude":
-                proc = _run_claude_probe(cmd, CLAUDE_VERSION_PROBE_TIMEOUT)
+                proc = _run_claude_probe(cmd, CLAUDE_VERSION_PROBE_TIMEOUT, env=probe_env)
             else:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
@@ -3564,6 +3588,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         "claude_sandbox": _claude_sandbox_config(),
         "binaries": binaries,
     }
+    if any(_env_str(key) for key in ("CCG_CLAUDE_ISOLATION_GUARD", "CCG_REDACTION_STATE_DIR", "CCG_VAULT_FILE")):
+        config["claude_isolation_guard"] = CLAUDE_ISOLATION_GUARD
+        config["redaction_state_dir"] = str(_vault_path(workdir).parent)
+        config["paths"]["redaction_state_dir"] = config["redaction_state_dir"]
     if args.json:
         print(json.dumps(config, ensure_ascii=False, indent=2))
     else:
@@ -3829,7 +3857,7 @@ def cmd_route(args: argparse.Namespace) -> int:
         backend_fallback = (frontend_engine, frontend_selected)
 
     claude_isolated, isolation_triggers = _check_claude_isolation_policy(
-        workdir, args.goal, force_isolate=args.isolate_claude,
+        workdir, args.goal, force_isolate=args.isolate_claude, policy=args.claude_policy,
     )
 
     # --- Lead Architect 3-Tier Priority Chain ---
@@ -4016,6 +4044,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         workdir,
         args.goal,
         force_isolate=bool(getattr(args, "isolate_claude", False)),
+        policy=args.claude_policy,
     )
     if claude_isolated and lead_model == DEFAULT_CLAUDE_CLI_ENGINE:
         lead_model = DEFAULT_CARBON_MODEL if harness == "antigravity" else "host"
@@ -4588,6 +4617,7 @@ def _emit_claude_fallback(
     fallback_model: str,
     action: str,
     reason: str,
+    redact: bool = False,
 ) -> int:
     """Write the Claude CLI fallback bundle and exit 42."""
     review = info["harness"] == "codex" and sandbox == "read-only"
@@ -4601,22 +4631,29 @@ def _emit_claude_fallback(
     fb_path = ccg_dir / "tasks" / f"{safe_id}_claude_fallback_prompt.md"
     expected_report = ccg_dir / "tasks" / f"{safe_id}.md"
 
+    fb_workdir = "." if redact else str(workdir)
+    fb_reason = reason
+    fb_expected_report = f".ccg/tasks/{safe_id}.md" if redact else str(expected_report)
+    if redact:
+        with _locked_vault(workdir) as current:
+            fb_reason = current.redact(fb_reason, prepared=True)
+
     fb_md = "\n".join(
         [
             f"# {role} Fallback Task Brief (Tier {fallback_tier}): `{task_id}`",
             "",
-            f"- **Workdir**: `{workdir}`",
+            f"- **Workdir**: `{fb_workdir}`",
             f"- **Task ID**: `{task_id}`",
             f"- **Fallback Tier**: `{fallback_tier}` (`claude-cli` -> `{fallback_model}`)",
             f"- **Target Model**: `{fallback_model}`",
             f"- **Sandbox Policy**: `{sandbox}`",
-            f"- **Fallback Reason**: `{reason}`",
-            f"- **Expected Report Path**: `{expected_report}`",
+            f"- **Fallback Reason**: `{fb_reason}`",
+            f"- **Expected Report Path**: `{fb_expected_report}`",
             "",
             "## Instructions for Fallback Reviewer" if review else "## Instructions for Fallback Architect",
             f"1. Respect the sandbox policy (`{sandbox}`: if `read-only`, do NOT modify source files).",
             "2. Execute the exact architectural / engineering task below inside the workdir.",
-            f"3. Save a concise Markdown completion summary to `{expected_report}`.",
+            f"3. Save a concise Markdown completion summary to `{fb_expected_report}`.",
             "",
             "## Original Task Prompt",
             prompt.strip(),
@@ -4835,15 +4872,877 @@ def _claude_sandbox_note(sandbox: dict) -> str:
     return "\n".join(lines)
 
 
+# Prompt-only redaction. The vault is local to a workspace and never injected.
+_BRIEF_ACTION = "UPDATE_ENGLISH_BRIEF_AND_RETRY"
+_STATE_ACTION = "REVIEW_REDACTION_STATE"
+_DOC4 = tuple(ipaddress.ip_network(s) for s in ("198.51.100.0/24", "203.0.113.0/24", "192.0.2.0/24"))
+_PRIVATE4 = tuple(ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+_ULA = ipaddress.ip_network("fc00::/7")
+_LINK = ipaddress.ip_network("fe80::/10")
+_DOC6 = ipaddress.ip_network("2001:db8::/32")
+_PRIVATE_POOL = ipaddress.ip_network("10.254.0.0/16")
+_V6_POOLS = tuple(ipaddress.ip_network(s) for s in (
+    "2001:db8:cc00::/112", "fdcc:cc00::/112", "fe80::cc00:0/112",
+))
+_STANDIN_RANGES = [str(net) for net in (*_DOC4, _PRIVATE_POOL, *_V6_POOLS)] + ["ccgv-h*.example.net"]
+_STANDARD_NETWORKS = {*_DOC4, *_PRIVATE4, _PRIVATE_POOL, _ULA, _LINK, *_V6_POOLS,
+                      ipaddress.ip_network("127.0.0.0/8"), ipaddress.ip_network("169.254.0.0/16")}
+_MASKS = {ipaddress.IPv4Network((0, n)).netmask for n in range(33)}
+_MASKS.update(ipaddress.IPv6Network((0, n)).netmask for n in range(129))
+_EXEMPT_IPS = {ipaddress.ip_network(s) for s in (
+    "127.0.0.0/8", "0.0.0.0/32", "169.254.169.254/32", "::/128", "::1/128", *_DOC4, _DOC6,
+)}
+
+_V4 = r"(?:[0-9]{1,3}\\?\.){3}[0-9]{1,3}"
+_V4_BOUND = rf"(?<![a-zA-Z0-9.])(?<!\\\.)(?:{_V4})(?![a-zA-Z0-9]|\\?\.[0-9])"
+_V6 = rf"(?:[0-9a-fA-F]{{0,4}}:){{2,8}}(?:{_V4}|[0-9a-fA-F]{{0,4}})(?:%[a-zA-Z0-9_.-]+)?"
+_LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_DOMAIN = rf"(?:{_LABEL}\.)+(?:[a-zA-Z]{{2,63}}|xn--[a-zA-Z0-9-]{{2,59}})"
+_HOST_ALIAS = re.compile(r"(?:^|\.)(ccgv-h[0-9]{3,}\.example\.net)$", re.I)
+_OPAQUE = r"CCGV_[A-Z]+_[0-9]{3,}"
+_TOKEN = re.compile(
+    rf"(?P<opaque>{_OPAQUE})"
+    rf"|(?P<ip>{_V4_BOUND}|(?<![a-zA-Z0-9]){_V6})(?:/(?P<bits>[0-9]{{1,3}}))?(?![a-zA-Z0-9])"
+    rf"|(?<![a-zA-Z0-9-])(?P<domain>{_DOMAIN})(?![a-zA-Z0-9-])"
+)
+_CJK = re.compile(r"[\u1100-\u11ff\u2e80-\u31ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f\U00020000-\U000323af]")
+_CODE = re.compile(r"(?<!\x60)(\x60+)(?!\x60)(.*?)(?<!\x60)\1(?!\x60)|^~~~[^\n]*\n(.*?)^~~~[ \t]*$", re.M | re.S)
+_PEM_NL = r"(?:\r?\n|(?:\\r)?\\n)"
+_PEM = re.compile(
+    r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY-----"
+    rf"(?:(?:[ \t]*{_PEM_NL}[ \t]*(?:Proc-Type|DEK-Info):[^\r\n\\]+)+[ \t]*{_PEM_NL})?"
+    rf"(?P<body>(?:[ \t]*{_PEM_NL}[ \t]*(?:[A-Za-z0-9+/]+={{0,2}}|={{1,2}}))+|[A-Za-z0-9+/]+={{0,2}})"
+    rf"(?P<end>[ \t]*{_PEM_NL}[ \t]*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----|[ \t]*-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----)?"
+)
+_PEM_LAST_LINE = re.compile(rf"[ \t]*{_PEM_NL}[ \t]*(?:[A-Za-z0-9+/]+={{0,2}}|={{1,2}})\Z")
+_CRED_KEY = (
+    r"(?:[A-Za-z0-9_-]*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|token|pass(?:word|wd)|private[_-]?key)"
+    r"|(?:[A-Za-z0-9_-]+[_-])?(?:pass|pwd))"
+)
+_CREDENTIAL = re.compile(
+    r"(?P<api>(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[a-zA-Z0-9_-]{12,}"
+    r"|eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)"
+    r"|(?i:(?<![A-Za-z0-9+._-])[a-z][a-z0-9+.-]*://)(?P<auth>[^\s/?#:@]*:[^\s/?#@]+)@"
+    r"|(?i:(?<![A-Za-z0-9_-])(?:ssh|sftp|scp|rsync)[ \t]+)(?P<login>[^\s:@/]+:[^\s@/]+)@"
+    r"|(?P<auth_hdr>(?i:(?<![A-Za-z0-9_-])authorization[ \t]*:[ \t]*))?(?P<scheme>(?i:(?<![A-Za-z0-9_-])(?:bearer|basic)))[ \t]+(?P<bearer>[a-zA-Z0-9._~+/=-]{8,})"
+    rf"""|(?i:(?<![A-Za-z0-9_-]){_CRED_KEY}(?:\\?['"])?[ \t]*[:=][ \t]*)"""
+    r"""(?:\\"(?P<esc_double>(?:[^"\\\n]|\\[^"\n])+)\\"|"(?P<double>[^"\n]+)"|'(?P<single>[^'\n]+)'|(?P<plain>[^\s'"\x60,;&<>}\]\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+))"""
+)
+_CRED_PLACEHOLDERS = frozenset({
+    "true", "false", "null", "none", "undefined", "required", "optional",
+    "disabled", "enabled", "example", "dummy", "test", "placeholder", "changeme",
+})
+_CRED_CODE_CALL = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*\([^)]*\)?$")
+_USER_EXEMPT = frozenset({
+    "string", "str", "int", "integer", "float", "number", "bool", "boolean",
+    "object", "any", "unknown", "void", "null", "none", "undefined",
+    "optional", "required", "true", "false", "dict", "list", "array", "map",
+    "set", "tuple", "bytes", "text", "char", "varchar", "uuid", "email",
+    "type", "class", "struct", "interface", "model", "schema", "record", "entity",
+    "user", "username", "login", "root", "admin", "administrator",
+    "guest", "anonymous", "default", "example", "dummy", "placeholder",
+})
+_CLAUDE_ENV_KEEP = frozenset({
+    "PATH", "HOME", "USER", "USERNAME", "LOGNAME", "SHELL",
+    "TMPDIR", "TEMP", "TMP",
+    "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "LANG", "LC_ALL", "LC_CTYPE", "TERM",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+    "CLAUDE_CONFIG_DIR", "CCG_HARNESS", "CCG_CLAUDE_BIN",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS",
+    "CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK",
+})
+_CLAUDE_ENV_STRIP = frozenset({"CCG_VAULT_FILE", "CCG_REDACTION_STATE_DIR"})
+
+
+def _pem_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for match in _PEM.finditer(text):
+        start, end = match.span()
+        body = match["body"]
+        if (not match["end"] and end < len(text) and text[end] in (" ", "\t")
+                and re.match(r"[ \t]+[^\r\n \t]", text[end:])):
+            tail = _PEM_LAST_LINE.search(body)
+            if tail and tail.start() > 0:
+                body = body[:tail.start()]
+                end = match.start("body") + tail.start()
+        b64 = re.sub(rf"{_PEM_NL}|[ \t]+", "", body)
+        if len(b64) >= 64:
+            spans.append((start, end))
+    return spans
+
+
+def _is_outer_closing_quote(text: str, match, group: str) -> bool:
+    if group == "esc_double":
+        q_pos = match.start(group) - 2
+        if q_pos < 0 or text[q_pos:q_pos + 2] != r'\"':
+            return False
+        prefix = text[match.start():q_pos]
+        if r'\"' in prefix:
+            return False
+        return match.start() >= 2 and text[match.start() - 2:match.start()] == r'\"'
+    q = '"' if group == "double" else "'"
+    q_pos = match.start(group) - 1
+    if q_pos < 0 or text[q_pos] != q:
+        return False
+    prefix = text[match.start():q_pos]
+    if q in prefix:
+        return False
+    if match.start() > 0 and text[match.start() - 1] == q:
+        return True
+    if q == '"':
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        before = text[line_start:q_pos]
+        if len(re.findall(r'(?<!\\)(?:\\\\)*"', before)) % 2 == 1:
+            return True
+    return False
+
+
+def _is_placeholder_secret(value: str) -> bool:
+    low = value.lower()
+    return (low in _CRED_PLACEHOLDERS
+            or (value.startswith("<") and value.endswith(">"))
+            or bool(re.fullmatch(r"x{4,}", low)))
+
+
+def _credential_spans(text: str) -> list[tuple[int, int]]:
+    spans = []
+    for match in _CREDENTIAL.finditer(text):
+        group = match.lastgroup
+        start, end = match.span(group)
+        value = match[group]
+        if group in ("plain", "bearer"):
+            while value.endswith("."):
+                value = value[:-1]
+                end -= 1
+            if group == "plain" and value.endswith(")") and "(" not in value:
+                value = value[:-1]
+                end -= 1
+        if not value or re.fullmatch(_OPAQUE, value) or value.startswith(("$", "{")):
+            continue
+        if group == "bearer":
+            if len(value) < 8 or _is_placeholder_secret(value):
+                continue
+            if not match["auth_hdr"]:
+                scheme = (match["scheme"] or "").lower()
+                if scheme == "basic":
+                    if not (re.fullmatch(r"[A-Za-z0-9+/]+=*", value) and re.search(r"[0-9+/=]", value)):
+                        continue
+                elif not re.search(r"[0-9._~+/=-]", value):
+                    continue
+        elif group in ("esc_double", "double", "single", "plain"):
+            if group in ("esc_double", "double", "single") and _is_outer_closing_quote(text, match, group):
+                continue
+            if len(value) < 8 or _is_placeholder_secret(value):
+                continue
+            if group == "plain" and (
+                value.startswith(("os.", "process.env.", "getenv(", "self."))
+                or bool(_CRED_CODE_CALL.fullmatch(value))
+            ):
+                continue
+        spans.append((start, end))
+    return spans
+
+
+def _has_secret(value: str) -> bool:
+    return bool(_pem_spans(value) or _credential_spans(value))
+_PERSONAL = re.compile(
+    rf"(?<![a-zA-Z0-9])(?P<EMAIL>[a-zA-Z0-9_%+~-][a-zA-Z0-9._%+~-]{{0,63}}@{_DOMAIN})(?![a-zA-Z0-9])"
+    r"|(?<![a-zA-Z0-9])(?P<ID>[0-9]{17}[0-9Xx]|[0-9]{15}|[0-9]{3}-[0-9]{2}-[0-9]{4})(?![a-zA-Z0-9])"
+    r"|(?<![a-zA-Z0-9])(?P<PHONE>(?:\+?86[ -]?)?1[3-9][0-9]{9}|(?:\+?1[ -]?)?\(?[0-9]{3}\)?[ -][0-9]{3}[ -][0-9]{4})(?![a-zA-Z0-9])"
+    r"|(?<![A-Za-z0-9_.-])(?P<HOME>/(?:home|Users)/[a-zA-Z0-9._-]+|[A-Za-z]:[\\/]+Users[\\/]+[a-zA-Z0-9._-]+)"
+    r"|(?<![A-Za-z0-9_-])(?i:(?:user(?:name)?|login))(?P<user_sep>[ \t]*[:=][ \t]*)(?P<user_q>['\"]?)(?P<USER>[a-zA-Z0-9._-]+)(?![a-zA-Z0-9._@-])"
+)
+
+
+class RedactionError(Exception):
+    def __init__(self, reason: str, action: str = _BRIEF_ACTION, **details):
+        super().__init__(reason)
+        self.reason, self.action, self.details = reason, action, details
+
+
+def _digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _vault_path(workdir: Path) -> Path:
+    if os.name == "nt":
+        base = _env_path("LOCALAPPDATA", Path.home() / "AppData" / "Local")
+    else:
+        base = _env_path("XDG_STATE_HOME", Path.home() / ".local" / "state")
+    folder = _env_path("CCG_REDACTION_STATE_DIR", base / "ccg-workflow" / "redaction")
+    path = folder / (_digest(os.path.normcase(str(workdir))) + ".json")
+    if _env_str("CCG_VAULT_FILE"):
+        path = Path(_env_str("CCG_VAULT_FILE")).expanduser().absolute()
+    return path.parent.resolve() / path.name
+
+
+@contextmanager
+def _locked_vault(workdir: Path):
+    path = _vault_path(workdir)
+    lock = path.with_name(path.name + ".lock")
+    try:
+        if (workdir in path.parents or path.is_symlink() or lock.is_symlink()
+                or (path.exists() and not path.is_file())):
+            raise RedactionError("unsafe_vault_path", _STATE_ACTION)
+        created = not path.parent.exists()
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        dedicated = not _env_str("CCG_VAULT_FILE") and (
+            path.parent.name == "redaction" or not any(path.parent.iterdir())
+        )
+        if os.name != "nt" and (created or dedicated):
+            path.parent.chmod(0o700)
+        with lock.open("a+b") as handle:
+            if os.name == "nt":
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                if path.exists():
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                else:
+                    data = {"version": 1, "generation": 1, "entries": [], "sessions": {}}
+                vault = _Vault(data)
+                if os.name != "nt" and path.exists():
+                    path.chmod(0o600)
+                generation = vault.generation
+                try:
+                    yield vault
+                except RedactionError:
+                    if vault.generation != generation:
+                        atomic_write_json(path, data)
+                    raise
+                atomic_write_json(path, data)
+            finally:
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError, IndexError) as exc:
+        raise RedactionError("redaction_state_error", _STATE_ACTION) from exc
+
+
+def _address(match):
+    raw = match["ip"].replace("\\.", ".").partition("%")[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+        if match["bits"] is not None and int(match["bits"]) != ip.max_prefixlen:
+            return ipaddress.ip_network(f"{ip}/{match['bits']}", strict=False)
+        return ip
+    except ValueError:
+        return None
+
+
+def _in_pool(ip):
+    return any(ip in pool for pool in (*_DOC4, _PRIVATE_POOL, *_V6_POOLS))
+
+
+def _counter(text: str) -> Counter:
+    found = Counter()
+    for match in _TOKEN.finditer(text):
+        if match["opaque"]:
+            found[match[0]] += 1
+        elif match["domain"]:
+            if _HOST_ALIAS.search(match[0]):
+                found[match[0].lower()] += 1
+        else:
+            addr = _address(match)
+            if addr is not None and _in_pool(getattr(addr, "network_address", addr)):
+                found[match[0]] += 1
+    return found
+
+
+def _remote_domains(text: str, hits: list[str]) -> set[str]:
+    targets = set()
+    for hit in hits:
+        targets.update(re.findall(_DOMAIN, hit.split()[-1].lower()))
+    for match in re.finditer(
+        rf"(?i)(?:(?<![A-Za-z0-9+._-])[a-z][a-z0-9+.-]*://(?:[^\s/@]+@)?|(?<![A-Za-z0-9_-])(?:host|domain)[ \t]*[:=][ \t]*['\"]?)({_DOMAIN})",
+        text,
+    ):
+        targets.add(match[1].lower())
+    return targets
+
+
+def _quoted_literals(text: str) -> list[str]:
+    literals = []
+
+    def remove_code(match):
+        literal = match[2] or match[3] or ""
+        if _CJK.search(literal):
+            literals.append(literal)
+        return ""
+
+    if _CJK.search(_CODE.sub(remove_code, text)):
+        raise RedactionError("cjk_in_english_body")
+    return literals
+
+
+class _Vault:
+    def __init__(self, data):
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or type(data.get("generation")) is not int or data["generation"] < 1
+                or not isinstance(data.get("entries"), list) or not isinstance(data.get("sessions"), dict)
+                or not isinstance(data.get("prepared_inputs", {}), dict)
+                or any(type(g) is not int or not 1 <= g <= data["generation"] for g in data["sessions"].values())):
+            raise RedactionError("invalid_vault", _STATE_ACTION)
+        self.data = data
+        self.forward = {}
+        self.reverse = {}
+        self.used = set()
+        self.reserved = set()
+        self.networks = []
+        self.domains = set()
+        self.counts = Counter()
+        self.sensitive = set()
+        self.unresolved = set()
+        self.next_number = Counter()
+        self.ip_candidates = {}
+        for entry in data["entries"]:
+            if not isinstance(entry, dict) or type(entry.get("active")) is not bool:
+                raise RedactionError("invalid_vault_entry", _STATE_ACTION)
+            kind, real, alias = entry["kind"], entry["real"], entry["standin"]
+            if (not all(isinstance(value, str) and value for value in (kind, real, alias))
+                    or alias in self.used or not _TOKEN.fullmatch(alias)
+                    or (kind == "IP" and not _in_pool(ipaddress.ip_address(alias)))
+                    or (kind in ("HOST", "DOMAIN") and not _HOST_ALIAS.fullmatch(alias))
+                    or (kind not in ("IP", "HOST", "DOMAIN") and not alias.startswith(f"CCGV_{kind}_"))
+                    or (kind == "SECRET" and not re.fullmatch("[a-f0-9]{64}", real))):
+                raise RedactionError("invalid_vault_entry", _STATE_ACTION)
+            if kind == "IP":
+                ipaddress.ip_address(real)
+            if kind in ("HOST", "DOMAIN"):
+                if not re.fullmatch(_DOMAIN, real):
+                    raise RedactionError("invalid_vault_entry", _STATE_ACTION)
+                real = entry["real"] = real.lower()
+                self.domains.add(real)
+            self.used.add(alias)
+            if entry["active"]:
+                if (kind, real) in self.forward:
+                    raise RedactionError("duplicate_vault_entry", _STATE_ACTION)
+                self.forward[kind, real] = alias
+                self.reverse[alias] = entry
+
+    @property
+    def generation(self):
+        return self.data["generation"]
+
+    def reserve(self, text, prepared=False):
+        for match in _TOKEN.finditer(text):
+            if match["ip"]:
+                addr = _address(match)
+                if addr is None:
+                    continue
+                if hasattr(addr, "network_address"):
+                    if addr not in _STANDARD_NETWORKS and _in_pool(addr.network_address):
+                        self.networks.append(addr)
+                    continue
+                if not _in_pool(addr):
+                    continue
+                value = str(addr)
+            elif match["domain"]:
+                alias = _HOST_ALIAS.search(match[0])
+                if not alias:
+                    continue
+                value = alias[1].lower()
+            else:
+                value = match[0]
+            if not (prepared and value in self.reverse):
+                self.reserved.add(value)
+
+    def _occupied(self, addr):
+        return str(addr) in self.reserved or any(addr in net for net in self.networks)
+
+    def finish_reservations(self):
+        changed = False
+        # Keep a complete private /24 together when a later literal occupies one of its addresses.
+        blocked = {v.rsplit(".", 1)[0] for v in self.reserved if v.startswith("10.254.")}
+        for net in self.networks:
+            if net.version == 4 and net.overlaps(_PRIVATE_POOL):
+                blocked.update(str(n[0]).rsplit(".", 1)[0] for n in _PRIVATE_POOL.subnets(new_prefix=24)
+                               if n.overlaps(net))
+        for alias, entry in list(self.reverse.items()):
+            if (alias in self.reserved or alias.rsplit(".", 1)[0] in blocked
+                    or (entry["kind"] == "IP" and self._occupied(ipaddress.ip_address(alias)))):
+                entry["active"] = False
+                del self.forward[entry["kind"], entry["real"]]
+                del self.reverse[alias]
+                changed = True
+        if changed:
+            self.data["generation"] += 1
+
+    def _allocate_ip(self, real):
+        addr = ipaddress.ip_address(real)
+        if addr.version == 4 and any(addr in net for net in _PRIVATE4):
+            source = real.rsplit(".", 1)[0]
+            prefixes = {value.rsplit(".", 1)[0]: alias.rsplit(".", 1)[0]
+                        for (kind, value), alias in self.forward.items()
+                        if kind == "IP" and alias.startswith("10.254.")}
+            if source in prefixes:
+                candidates = [ipaddress.ip_address(prefixes[source] + "." + real.split(".")[-1])]
+            else:
+                taken = {v.rsplit(".", 1)[0] for v in self.used | self.reserved if v.startswith("10.254.")}
+                candidates = (net[int(addr) % 256] for net in _PRIVATE_POOL.subnets(new_prefix=24)
+                              if str(net[0]).rsplit(".", 1)[0] not in taken
+                              and not any(n.version == 4 and n.overlaps(net) for n in self.networks))
+        else:
+            if addr.version == 4:
+                pool = _DOC4
+                indices = range(101, 255)
+            else:
+                pool = (_V6_POOLS[1 if addr in _ULA else 2 if addr in _LINK else 0],)
+                indices = range(1, 65536)
+            if pool not in self.ip_candidates:
+                self.ip_candidates[pool] = (net[n] for net in pool for n in indices)
+            candidates = self.ip_candidates[pool]
+        for candidate in candidates:
+            if str(candidate) not in self.used and not self._occupied(candidate):
+                return str(candidate)
+        raise RedactionError("standin_pool_exhausted", "REVIEW_REDACTION_STATE")
+
+    def _alias(self, kind, value, validate):
+        if kind != "SECRET" and _has_secret(value):
+            kind = "SECRET"
+        if validate:
+            raise RedactionError("sensitive_english_text")
+        self.sensitive.add(value)
+        self.counts[kind] += 1
+        real = _digest(value) if kind == "SECRET" else value
+        if (kind, real) in self.forward:
+            return self.forward[kind, real]
+        if kind == "IP":
+            alias = self._allocate_ip(real)
+        else:
+            while True:
+                self.next_number[kind] += 1
+                number = self.next_number[kind]
+                alias = (f"ccgv-h{number:03d}.example.net" if kind in ("HOST", "DOMAIN")
+                         else f"CCGV_{kind}_{number:03d}")
+                if alias not in self.used and alias not in self.reserved:
+                    break
+        entry = {"kind": kind, "real": real, "standin": alias, "active": True}
+        self.data["entries"].append(entry)
+        self.forward[kind, real] = alias
+        self.reverse[alias] = entry
+        self.used.add(alias)
+        return alias
+
+    def _ip(self, match, validate, prepared):
+        addr = _address(match)
+        if addr is None:
+            return match[0]
+        if hasattr(addr, "network_address"):
+            if addr in _STANDARD_NETWORKS or any(addr.version == n.version and addr.subnet_of(n) for n in _EXEMPT_IPS):
+                return match[0]
+            return self._alias("NET", match[0], validate)
+        if (addr in _MASKS or any(addr in net for net in _EXEMPT_IPS)
+                or (prepared and str(addr) in self.reverse)):
+            return match[0]
+        alias = self._alias("IP", str(addr), validate)
+        return _format_address(alias, match)
+
+    def redact(self, text, *, validate=False, prepared=False):
+        """Find spans in the original only. Never feed replacements back to the matcher."""
+        hits = _detect_remote_shell_commands(text)
+        detected = _remote_domains(text, hits)
+        if validate:
+            domains = self.domains | detected
+        else:
+            self.domains.update(detected)
+            domains = self.domains
+        remote_logins = {hit.split()[-1].lower() for hit in hits if "@" in hit}
+        spans = []
+        for start, end in _pem_spans(text):
+            spans.append((start, end, "SECRET", None))
+        for start, end in _credential_spans(text):
+            spans.append((start, end, "SECRET", None))
+        for match in _PERSONAL.finditer(text):
+            kind = match.lastgroup
+            value = match[kind]
+            if re.fullmatch(_OPAQUE, value.partition("@")[0]):
+                continue
+            start, end = match.span(kind)
+            if kind == "USER":
+                if value.lower() in _USER_EXEMPT:
+                    continue
+                if (":" in (match["user_sep"] or "") and not match["user_q"]
+                        and re.match(r"[ \t]+[A-Za-z]+(?![A-Za-z]|[ \t]*[:=])", text[end:])):
+                    continue
+            if kind == "EMAIL" and value.lower() in remote_logins:
+                end, kind = start + value.index("@"), "USER"
+            spans.append((start, end, kind, None))
+        for match in re.finditer(r"(?<![a-zA-Z0-9_.-])([a-zA-Z0-9_.-]+)@(?=\[?[0-9a-fA-F:.]+(?:%[a-zA-Z0-9_.-]+)?\]?(?![a-zA-Z0-9_.-]))", text):
+            if not re.fullmatch(_OPAQUE, match[1]):
+                spans.append((*match.span(1), "USER", None))
+        home = str(Path.home())
+        if len(home) > 3:
+            for match in re.finditer(re.escape(home) + r"(?![a-zA-Z0-9_.-])", text):
+                spans.append((*match.span(), "HOME", None))
+        login = _env_str("USERNAME" if os.name == "nt" else "USER")
+        if login and login.lower() not in ("user", "root", "admin", "administrator"):
+            for match in re.finditer(r"(?<![a-zA-Z0-9_.-])" + re.escape(login) + r"(?![a-zA-Z0-9_.-])", text):
+                spans.append((*match.span(), "USER", None))
+        for match in _TOKEN.finditer(text):
+            if match["ip"]:
+                spans.append((*match.span(), "IP", match))
+            elif match["domain"] and not _HOST_ALIAS.search(match[0]):
+                domain = match[0].lower()
+                for i in [0] + [m.end() for m in re.finditer(r"\.", domain)]:
+                    target = domain[i:]
+                    if target in domains:
+                        kind = "DOMAIN" if ("DOMAIN", target) in self.forward else "HOST"
+                        spans.append((match.start()+i, match.end(), kind, None))
+                        break
+        selected = []
+        for span in sorted(spans, key=lambda row: (row[0], -row[1], 0 if row[2] == "SECRET" else 1)):
+            start, end, kind, match = span
+            if selected and start < selected[-1][1]:
+                if kind == "SECRET" and selected[-1][2] != "SECRET":
+                    while selected and start < selected[-1][1] and selected[-1][2] != "SECRET":
+                        selected.pop()
+                    if selected and start < selected[-1][1]:
+                        continue
+                else:
+                    continue
+            selected.append(span)
+        pieces, pos = [], 0
+        for start, end, kind, match in selected:
+            value = text[start:end]
+            if kind == "IP":
+                alias = self._ip(match, validate, prepared)
+            else:
+                alias = self._alias(kind, value.lower() if kind in ("HOST", "DOMAIN") else value, validate)
+            pieces.extend((text[pos:start], alias))
+            pos = end
+        pieces.append(text[pos:])
+        return "".join(pieces)
+
+    def restore(self, text):
+        def replace(match):
+            value = match[0]
+            prefix = ""
+            if match["ip"]:
+                addr = _address(match)
+                if addr is None or hasattr(addr, "network_address"):
+                    return value
+                key = str(addr)
+            elif match["domain"]:
+                host = _HOST_ALIAS.search(value)
+                if not host:
+                    return value
+                prefix, key = value[:host.start(1)], host[1].lower()
+            else:
+                key = value
+            entry = self.reverse.get(key)
+            if entry is None:
+                if not match["ip"] and key not in self.reserved:
+                    self.unresolved.add(key)
+                return value
+            if entry["kind"] == "SECRET":
+                return value
+            if match["ip"]:
+                return _format_address(entry["real"], match)
+            return prefix + entry["real"]
+
+        return _TOKEN.sub(replace, text)
+
+    def report(self):
+        return {"scope": "prompt", "workspace_files": "unprotected",
+                "replacements": sum(self.counts.values()), "counts": dict(self.counts),
+                "unresolved": sorted(self.unresolved), "standin_ranges": _STANDIN_RANGES,
+                "generation": self.generation}
+
+
+def _format_address(value, match):
+    if "\\." in match["ip"]:
+        value = value.replace(".", "\\.")
+    _, sep, zone = match["ip"].partition("%")
+    return value + sep + zone + ("/" + match["bits"] if match["bits"] else "")
+
+
+def _prepared_file(path, workdir):
+    ccg = workdir / ".ccg"
+    if ccg not in path.parents:
+        return False
+    relative = path.relative_to(ccg)
+    return (".en." in path.name or relative.parts == ("plan.md",) or relative.parts[0] == "reviews"
+            or (relative.parts[0] == "tasks" and not path.name.endswith(("_answers.json", "btw_note.txt"))))
+
+
+def _reserve_files(vault, workdir, refs):
+    """Read only for collision detection. Never change or present these files as redacted."""
+    inputs = vault.data.get("prepared_inputs", {})
+    for root in dict.fromkeys([workdir, *refs]):
+        for parent, dirs, files in os.walk(root):
+            dirs[:] = [name for name in dirs if name not in (".git", "__pycache__", "node_modules", ".venv")]
+            for name in files:
+                path = Path(parent) / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                prepared = _prepared_file(path, workdir)
+                if inputs and not prepared:
+                    expected = inputs.get(_digest(os.path.normcase(str(path))))
+                    if expected:
+                        prepared = hashlib.sha256(path.read_bytes()).hexdigest() == expected
+                with path.open("rb") as stream:
+                    for line in stream:
+                        if b"\0" in line:
+                            break
+                        lower = line.lower()
+                        if any(hint in lower for hint in (b"ccgv", b"198.", b"203.", b"192.", b"10.",
+                                                          b"\\.", b":cc00", b"/")):
+                            vault.reserve(line.decode("utf-8", "ignore"), prepared=prepared)
+
+
+_EN_MARKER = re.compile(r"^<!-- ccg-en: (.+?) -->[ \t]*$", re.M)
+
+
+def _read_brief(path):
+    if not path.exists():
+        return {}
+    text = path.read_text(encoding="utf-8")
+    markers = list(_EN_MARKER.finditer(text))
+    if not markers or text[:markers[0].start()].strip():
+        return {}
+    records = {}
+    for i, marker in enumerate(markers):
+        try:
+            meta = json.loads(marker[1])
+            key, source_hash = meta["id"], meta["source_hash"]
+            if not isinstance(key, str) or key in records or not isinstance(source_hash, str):
+                return {}
+        except (ValueError, KeyError, TypeError):
+            return {}
+        end = markers[i+1].start() if i+1 < len(markers) else len(text)
+        records[key] = (source_hash, text[marker.end():end].strip())
+    return records
+
+
+def _brief_sources(ccg_dir, task_id=None, prompt_file=None, *, executing=False):
+    sources = [ccg_dir / "goal.md", ccg_dir / "decisions.md"]
+    for folder in (ccg_dir, ccg_dir / "decisions", ccg_dir / "tasks"):
+        for path in sorted(folder.glob("resume_*_prompt.txt")):
+            if executing:
+                if prompt_file not in (path, path.with_suffix(".en.txt")):
+                    continue
+            elif task_id:
+                key = path.stem[len("resume_"):-len("_prompt")]
+                resolved = ccg_dir / "decisions" / f"resolved_{key}.json"
+                if key != task_id and resolved.exists():
+                    if json.loads(resolved.read_text(encoding="utf-8")).get("task_id") != task_id:
+                        continue
+                elif key != task_id:
+                    continue
+            sources.append(path)
+    result = {}
+    for path in sources:
+        if not path.exists():
+            continue
+        if path.is_symlink():
+            raise RedactionError("unsafe_brief_path", _STATE_ACTION)
+        target = path.with_suffix(".en" + path.suffix)
+        if target.is_symlink():
+            raise RedactionError("unsafe_brief_path", _STATE_ACTION)
+        kind = "resume" if path.suffix == ".txt" else path.stem
+        source = path.read_text(encoding="utf-8").strip()
+        parts = re.split(r"(?m)(?=^##[ \t]+)", source) if kind == "decisions" else [source]
+        parts = [part.strip() for part in parts if part.strip()] or [""]
+        stem = path.relative_to(ccg_dir).with_suffix("").as_posix()
+        result[target] = [(f"{stem}:{i}", kind, part) for i, part in enumerate(parts, 1)]
+    return result
+
+
+def _validate_translation(vault, entry, text):
+    if not isinstance(text, str) or not text.strip() or "<!-- ccg-en:" in text:
+        raise RedactionError("invalid_english_entry")
+    if _counter(text) != entry["expected_standins"]:
+        raise RedactionError("standin_mismatch")
+    def domains(value):
+        return {m[0].lower() for m in _TOKEN.finditer(value) if m["domain"]}
+
+    if domains(text) - domains(entry["redacted_text"]):
+        raise RedactionError("unexpected_english_domain")
+    vault.redact(text, validate=True, prepared=True)
+    return _quoted_literals(text)
+
+
+def _translations(args):
+    try:
+        inputs = {}
+        if args.input_file:
+            path = args.input_file.resolve()
+            raw = path.read_bytes()
+            # A saved translation request contains current aliases. Only trust those exact bytes.
+            inputs[_digest(os.path.normcase(str(path)))] = hashlib.sha256(raw).hexdigest()
+            payload = json.loads(raw.decode("utf-8-sig"))
+        else:
+            payload = json.loads(args.input_json)
+        if isinstance(payload, dict):
+            payload = payload.get("entries", payload.get("translations", payload.get("items")))
+        if not isinstance(payload, list):
+            raise ValueError
+        result = {}
+        for item in payload:
+            key = item["id"]
+            if not isinstance(key, str) or key in result:
+                raise ValueError
+            text = next((item[k] for k in ("english_text", "text", "translation", "english", "text_en") if k in item), None)
+            result[key] = (item["source_hash"], text)
+        return result, inputs
+    except (KeyError, OSError, ValueError, TypeError) as exc:
+        raise RedactionError("invalid_english_input") from exc
+
+
+def _english_briefs(vault, sources, operation, updates=None):
+    """Re-derive entries from local sources. Never trust a caller's hashes or stand-in list."""
+    pending, quoted, pruned, briefs, writes = [], [], [], {}, {}
+    for parts in sources.values():
+        for _, _, original in parts:
+            vault.domains.update(_remote_domains(original, _detect_remote_shell_commands(original)))
+    for target, parts in sources.items():
+        existing = _read_brief(target)
+        keys = {key for key, _, _ in parts}
+        stale = sorted(set(existing) - keys)
+        if operation == "execute" and set(existing) != keys:
+            raise RedactionError("missing_or_stale_english_brief")
+        records, bodies = [], []
+        for key, kind, original in parts:
+            text = vault.redact(original)
+            entry = {"id": key, "kind": kind, "source_hash": _digest(original),
+                     "redacted_text": text, "expected_standins": _counter(text)}
+            saved = existing.get(key)
+            if updates is not None and key in updates:
+                saved = updates.pop(key)
+            try:
+                if not saved or saved[0] != entry["source_hash"]:
+                    raise RedactionError("stale_source_hash")
+                quoted.extend(_validate_translation(vault, entry, saved[1]))
+            except RedactionError:
+                if operation != "prepare":
+                    raise
+                pending.append(entry)
+                continue
+            meta = json.dumps({"id": key, "source_hash": entry["source_hash"]}, ensure_ascii=False)
+            records.append(f"<!-- ccg-en: {meta} -->\n{saved[1].strip()}\n")
+            bodies.append(saved[1].strip())
+        briefs[target] = "\n\n".join(bodies)
+        if operation == "commit":
+            writes[target] = "\n".join(records)
+        elif operation == "prepare" and stale and len(records) == len(parts):
+            writes[target] = "\n".join(records)
+            pruned.extend(stale)
+    if updates:
+        raise RedactionError("unknown_english_entry")
+    return briefs, writes, pending, quoted, pruned
+
+
+def cmd_english(args):
+    workdir = resolve_workdir(args.workdir)
+    ccg_dir = ensure_ccg_dir(workdir)
+    updates, inputs = _translations(args) if args.operation == "commit" else (None, {})
+    with _locked_vault(workdir) as vault:
+        if inputs:
+            vault.data.setdefault("prepared_inputs", {}).update(inputs)
+        _reserve_files(vault, workdir, _resolve_claude_add_dirs(args.add_dir))
+        vault.finish_reservations()
+        sources = _brief_sources(ccg_dir, getattr(args, "task_id", None))
+        if updates is not None:
+            # Task-scoped prepares may intentionally leave unrelated resumes untranslated.
+            sources = {path: parts for path, parts in sources.items()
+                       if parts[0][1] != "resume" or parts[0][0] in updates}
+        _, writes, pending, quoted, pruned = _english_briefs(vault, sources, args.operation, updates)
+        for path, content in writes.items():
+            _atomic_write_text(path, content)
+        output = {"ok": True, "entries": pending, "written": list(map(str, writes)),
+                  "generation": vault.generation, "quoted_cjk_literals": quoted}
+        if pruned:
+            output["pruned"] = pruned
+    print(json.dumps(output, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _has_active_standins(vault, text: str) -> bool:
+    for key in _counter(text):
+        if key in vault.reverse:
+            return True
+        host = _HOST_ALIAS.search(key)
+        if host and host[1].lower() in vault.reverse:
+            return True
+        match = _TOKEN.fullmatch(key)
+        if match and match["ip"]:
+            addr = _address(match)
+            if addr is not None and not hasattr(addr, "network_address") and str(addr) in vault.reverse:
+                return True
+    return False
+
+
+_STANDIN_NOTE = """Some identifiers were replaced before this prompt reached you. Addresses in
+the listed ranges and ccgv-h* hosts are synthetic stand-ins; CCGV_* tokens are
+opaque. Keep them unchanged and do not create new ones. Vendor or region
+details may be withheld; ask if they affect the answer.
+Reply in Simplified Chinese."""
+_DISK_NOTE = ("Workspace files on disk are NOT redacted and keep original values, "
+              "which may differ from the synthetic stand-ins in this prompt.")
+
+
+def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, mode):
+    ccg_dir = workdir / ".ccg"
+    prompt_file = Path(args.prompt_file).expanduser().resolve() if args.prompt_file else None
+    with _locked_vault(workdir) as vault:
+        _reserve_files(vault, workdir, add_dirs)
+        sources = _brief_sources(ccg_dir, prompt_file=prompt_file, executing=True)
+        resume = next((p for p in sources if p.suffix == ".txt"), None)
+        if prompt_file and prompt_file.match("resume_*_prompt.en.txt") and not resume:
+            raise RedactionError("missing_resume_source")
+        if not resume:
+            vault.reserve(prompt, prepared=True)
+        vault.finish_reservations()
+        if args.resume_session and vault.data["sessions"].get(args.resume_session, 1) != vault.generation:
+            raise RedactionError("vault_generation_changed", "START_NEW_CLAUDE_SESSION")
+        briefs, _, _, _, _ = _english_briefs(vault, sources, "execute")
+        if resume:
+            prompt = briefs.pop(resume)
+        else:
+            _quoted_literals(prompt)
+        sections = [prompt]
+        for path, body in briefs.items():
+            heading = "Workflow goal" if path.name == "goal.en.md" else "Confirmed User Decisions & BTW Constraints (MUST FOLLOW)"
+            sections.append(f"## {heading}\n{body}")
+        combined = _inject_ccg_protocol_and_decisions(
+            "\n\n---\n\n".join(sections), ccg_dir, bool(args.resume_session), harness, english=True,
+        )
+        if sandbox["mode"] == "mapped":
+            combined = _rewrite_prompt_paths_for_sandbox(combined, paths)
+            if not args.resume_session or sandbox["refs"]:
+                combined = _claude_sandbox_note(sandbox) + "\n\n---\n\n" + combined
+        safe = vault.redact(combined, prepared=True)
+        literals = _quoted_literals(safe)
+        has_active = _has_active_standins(vault, safe)
+        note = _STANDIN_NOTE + "\n" + ", ".join(_STANDIN_RANGES)
+        if mode == "read-only":
+            note += "\n" + _DISK_NOTE
+        report = vault.report()
+        report["quoted_cjk_literals"] = literals
+    if (report["replacements"] or has_active) and mode == "workspace-write":
+        raise RedactionError("redacted_workspace_write", "USE_READ_ONLY_OR_DISABLE_REDACTION", redaction=report)
+    return vault, safe + "\n\n" + note + "\n", report
+
+
 def cmd_claude_exec(args: argparse.Namespace) -> int:
     """Run a scoped headless Claude Code CLI task (Lead Architect Tier 1) with exit-42 fallback."""
     workdir = resolve_workdir(args.workdir)
     ccg_dir = ensure_ccg_dir(workdir)
 
-    if args.prompt_file:
-        prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
-    else:
-        prompt = args.prompt
+    redact = (args.claude_policy or CLAUDE_ISOLATION_GUARD) == "redact"
+    try:
+        prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    except (OSError, ValueError) as exc:
+        if redact:
+            raise RedactionError("unreadable_prompt", _STATE_ACTION) from exc
+        raise
 
     if not prompt or not prompt.strip():
         print("Error: prompt cannot be empty.", file=sys.stderr)
@@ -4861,16 +5760,6 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             if not raw_dirs:
                 raw_dirs = _saved_claude_add_dirs(state, args.resume_session, args.task_id)
 
-    if effective_sandbox == "read-only" and args.permission_mode not in (None, "plan"):
-        print(json.dumps({
-            **info,
-            "exit_code": 2,
-            "error": "conflicting_readonly_permission_mode",
-            "sandbox": effective_sandbox,
-            "permission_mode": args.permission_mode,
-        }, ensure_ascii=False, indent=2))
-        return 2
-
     def isolation_block(triggers: list[str]) -> int:
         return _emit_claude_isolation_block(
             info=info,
@@ -4882,6 +5771,19 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             triggers=triggers,
             recommended_model=args.carbon_model,
         )
+
+    if args.isolate_claude or args.claude_policy == "isolate":
+        return isolation_block(["flag:--isolate-claude"])
+
+    if effective_sandbox == "read-only" and args.permission_mode not in (None, "plan"):
+        print(json.dumps({
+            **info,
+            "exit_code": 2,
+            "error": "conflicting_readonly_permission_mode",
+            "sandbox": effective_sandbox,
+            "permission_mode": args.permission_mode,
+        }, ensure_ascii=False, indent=2))
+        return 2
 
     def argument_block(reason: str, triggers: list[str]) -> int:
         # Invalid arguments only block this invocation. Do not lock or reroute the workflow.
@@ -4925,7 +5827,7 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
     warn_add_dir = writable_refs and bool(cli_dirs)
     if warn_add_dir:
         info.setdefault("warnings", []).append("direct_add_dir_not_readonly")
-    effective_prompt = _inject_ccg_protocol_and_decisions(
+    effective_prompt = prompt if redact else _inject_ccg_protocol_and_decisions(
         prompt, ccg_dir, is_resume=bool(args.resume_session), harness=info["harness"]
     )
     # Check both user-supplied paths and symlink targets before replacing host paths.
@@ -4935,9 +5837,17 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         *raw_dirs,
         *cli_dirs,
         sanitized_consult=args.sanitized_consult,
+        policy=args.claude_policy,
     )
     if claude_isolated:
         return isolation_block(isolation_triggers)
+
+    vault = None
+    if redact:
+        vault, effective_prompt, info["redaction"] = _redacted_prompt(
+            args, workdir, prompt, info["harness"], add_dirs, sandbox, replacements, effective_sandbox,
+        )
+        prompt = effective_prompt.rsplit("\n\n" + _STANDIN_NOTE, 1)[0]
 
     if info["harness"] == "antigravity":
         quotas = _load_swarm_quotas(args.swarm_models_json, args.swarm_models_file)
@@ -4955,12 +5865,13 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             ccg_dir=ccg_dir,
             task_id=args.task_id,
             sandbox=effective_sandbox,
-            prompt=prompt,
+            prompt=effective_prompt if vault else prompt,
             fallback_tier=fb_tier,
             fallback_model=fb_model,
             action=fb_action,
             fallback_engine=fb_engine,
             reason=reason,
+            redact=bool(vault),
         )
 
     if args.simulate_quota_error or _env_bool("CCG_SIMULATE_CLAUDE_QUOTA"):
@@ -4973,8 +5884,18 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
     env, active_proxy = build_codex_env()
     env["CCG_HARNESS"] = "claude-code"
     env, claude_stream_env = _apply_claude_streaming_env(env)
+    if vault:
+        # Do not pass the vault location or copies of prompt secrets through inherited variables,
+        # while preserving essential runtime/system/proxy environment variables.
+        sensitive = [value.lower() for value in vault.sensitive if len(value) >= 5]
+        keep = _CLAUDE_ENV_KEEP | {k.upper() for k in claude_stream_env}
+        env = {
+            k: v for k, v in env.items()
+            if k.upper() not in _CLAUDE_ENV_STRIP
+            and (k.upper() in keep or not any(val in v.lower() for val in sensitive))
+        }
     try:
-        claude_bin, claude_ver = find_claude_binary(workdir)
+        claude_bin, claude_ver = find_claude_binary(workdir, probe_env=env if vault else None)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         return fallback(str(exc))
 
@@ -4982,7 +5903,7 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         env[config["ro_env"]] = "1"
     else:
         env.pop(config["ro_env"], None)
-    if mapped:
+    if mapped and not redact:
         effective_prompt = _rewrite_prompt_paths_for_sandbox(effective_prompt, replacements)
         if not args.resume_session or sandbox["refs"]:
             effective_prompt = _claude_sandbox_note(sandbox) + "\n\n---\n\n" + effective_prompt
@@ -5040,6 +5961,14 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
 
     session_id = parsed["session_id"] or args.resume_session
     agent_msg = parsed["result"]
+    if vault:
+        if session_id:
+            with _locked_vault(workdir) as current:
+                current.data["sessions"][session_id] = vault.generation
+        agent_msg = vault.restore(agent_msg)
+        proc_stderr = vault.restore(proc_stderr)
+        prompt = vault.restore(prompt)
+        info["redaction"]["unresolved"] = sorted(vault.unresolved)
     safe_id = sanitize_id(args.task_id)
     report_path = ccg_dir / "tasks" / f"{safe_id}.md"
     effective_exit = proc_rc if proc_rc != 0 else (1 if parsed["is_error"] else 0)
@@ -6158,6 +7087,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run a scoped headless Claude Code CLI task (Lead Architect Tier 1) with exit-42 fallback to Opus/Carbon.",
     )
     p_cexec.add_argument("--task-id", required=True)
+    p_cexec.add_argument("--isolate-claude", action="store_true")
+    for command in (p_route, p_init, p_cexec):
+        command.add_argument("--claude-policy", choices=("off", "on", "redact", "isolate"))
     cprompt_grp = p_cexec.add_mutually_exclusive_group(required=True)
     cprompt_grp.add_argument("--prompt")
     cprompt_grp.add_argument("--prompt-file")
@@ -6274,6 +7206,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_grev.add_argument("--timeout", type=int, default=300)
     p_grev.set_defaults(func=cmd_gemini_review)
 
+    english = sub.add_parser("english", help="Prepare or validate English briefs for Claude.")
+    actions = english.add_subparsers(dest="operation", required=True)
+    prepare = actions.add_parser("prepare")
+    prepare.add_argument("--task-id")
+    commit = actions.add_parser("commit")
+    inputs = commit.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--input-file", type=Path)
+    inputs.add_argument("--input-json")
+    for command in (prepare, commit):
+        command.add_argument("--workdir")
+        command.add_argument("--add-dir", action="append", default=[])
+        command.add_argument("--json", action="store_true")
+        command.set_defaults(func=cmd_english)
+
     for command in sub.choices.values():
         command.add_argument("--harness", choices=("auto", *HARNESSES), default="auto")
 
@@ -6283,8 +7229,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "isolate_claude", False) and args.claude_policy in ("off", "redact"):
+        print(json.dumps({"exit_code": EXIT_CN_POLICY_GEMINI_ONLY, "claude_isolation_blocked": True,
+                          "reason": "conflicting_claude_policy", "action": "CORRECT_ARGUMENTS_AND_RETRY"}))
+        return EXIT_CN_POLICY_GEMINI_ONLY
     try:
         return args.func(args)
+    except RedactionError as exc:
+        print(json.dumps({"exit_code": EXIT_REDACTION_FAILED, "reason": exc.reason,
+                          "action": exc.action, **exc.details}, ensure_ascii=False))
+        return EXIT_REDACTION_FAILED
     except Exception as exc:
         print(f"ccg_runner error: {exc}", file=sys.stderr)
         return 1

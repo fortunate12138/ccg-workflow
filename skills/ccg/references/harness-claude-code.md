@@ -143,4 +143,4 @@ Branch strictly on the `status` result:
 ## 4. Language & Optional Guards
 
 - **Simplified Chinese User Deliverables**: Prompts to `codex-exec` / `gemini-exec` may be in English, but **all user-facing outputs** (`.ccg/plan.md`, confirmation questions, `[BTW]` notes, review summaries, and final responses) **must be in Simplified Chinese (简体中文)**.
-- **Optional Guards (OFF by default)**: `CCG_CODEX_ACCOUNT_GUARD` (`off` | `personal`) and `CCG_CLAUDE_ISOLATION_GUARD` (`off` | `on`) both default to `off`.
+- **Optional Guards (OFF by default)**: `CCG_CODEX_ACCOUNT_GUARD` (`off` | `personal`) and `CCG_CLAUDE_ISOLATION_GUARD` (`off` | `on` | `redact`, with per-call `--claude-policy off|on|redact|isolate`) both default to `off`. Note that open-source `redact` applies only to `claude-exec` prompts (`workspace_files: "unprotected"`, `exit 45` on write-mode replacements or stale English briefs); in a `claude-code` host session where the host itself is Lead, `claude-exec` is normally not invoked.

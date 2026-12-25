@@ -127,7 +127,9 @@ All settings are controlled via optional `CCG_*` environment variables (see [`ex
 - **External Gemini Fallback & Optional Guards**:
   - `CCG_ALLOW_EXTERNAL_GEMINI`: controls whether routing / `exit 42` fallback may use the external `gemini-api` CLI (unset follows the Phase 2 `grill-me` user decision `off` / `review_only` / `all`; set `0`/`off`/`false` to disable completely, `review_only` for review-only, or `1`/`on`/`true`/`all` to allow all);
   - `CCG_CODEX_ACCOUNT_GUARD=personal` (`off` by default): enforces personal Codex workspace plans + optional allowlist in [`examples/ccg_personal_policy.example.json`](./examples/ccg_personal_policy.example.json);
-  - `CCG_CLAUDE_ISOLATION_GUARD=on` (`off` by default) or `--isolate-claude`: screens non-loopback IPs, SSH targets, and domestic cloud identifiers before invoking `claude-exec`.
+  - `CCG_CLAUDE_ISOLATION_GUARD=off|on|redact` (`off` by default; per-call `--claude-policy off|on|redact|isolate` or `--isolate-claude` overrides):
+    - `on` / `--isolate-claude`: screens non-loopback IPs, SSH targets, and domestic cloud identifiers before invoking `claude-exec` (`exit 44`);
+    - `redact`: open-source **prompt-only** redaction (IANA RFC 5737/3849 & `10.254.0.0/16` stand-ins + `ccg_runner.py english prepare|commit` English brief protocol). **Workspace files on disk remain unredacted** (`workspace_files: "unprotected"`); when any replacement occurs under `--sandbox workspace-write`, `claude-exec` fails closed with `exit 45` (`action: "USE_READ_ONLY_OR_DISABLE_REDACTION"`) to avoid writing stand-ins into real code, while `--sandbox read-only` runs with an explicit disk-unredacted notice. Mapping state is stored outside the workspace under `CCG_REDACTION_STATE_DIR` (or `CCG_VAULT_FILE`).
 - **Cross-Directory Audits & Optional Sandbox Wrapper**:
   - `claude-exec --add-dir <dir>` (repeatable): grants cross-directory access to external directories/repos (strictly read-only under `--sandbox read-only` or `CCG_CLAUDE_SANDBOX=mapped`), persisted per session and auto-reused on `--resume-session`;
   - `CCG_CLAUDE_SANDBOX=off|mapped` (default `off` leaves standard `claude` unchanged; `mapped` adapts to custom container/bwrap sandbox wrappers via `CCG_CLAUDE_SANDBOX_*`, plus `CCG_CLAUDE_PROBE_TIMEOUT_SCALE` to scale CLI probe timeouts).
@@ -142,7 +144,8 @@ See **[`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)**, **[`docs/ARCHITECTUR
 | :---: | :--- | :--- |
 | `42` | Rate limit, quota exhaustion, or active cooldown on Claude/Codex CLI | Emits `quota_exhausted: true`, `fallback_engine`, `fallback_model`, and `fallback_prompt_file` for immediate failover. |
 | `43` | Child CLI emitted `<CCG_DECISION>` requiring user input | Saves `.ccg/decisions/pending.json`, asks the user, records via `ccg_runner.py decide`, and resumes losslessly with `--resume-session`. |
-| `44` | Optional Claude infrastructure isolation guard triggered (`CCG_CLAUDE_ISOLATION_GUARD=on` or `--isolate-claude`), or mutually exclusive `--sanitized-consult` + `--add-dir` passed | Blocks `claude-exec` before launch and routes the task to Gemini or the non-Claude host. |
+| `44` | Optional Claude infrastructure isolation guard triggered (`CCG_CLAUDE_ISOLATION_GUARD=on`, `--isolate-claude`, `--claude-policy isolate`, or locked workflow state), or mutually exclusive flags (`--sanitized-consult` + `--add-dir`, `--isolate-claude` + `--claude-policy off\|redact`) | Blocks `claude-exec` before launch: policy isolation routes to Gemini or the non-Claude host; argument conflicts return `action: "CORRECT_ARGUMENTS_AND_RETRY"`. |
+| `45` | Prompt redaction / English brief guard failure (`redacted_workspace_write`, missing/stale/invalid English brief or CJK body, `vault_generation_changed`, stand-in pool exhausted, or unsafe vault path) | **Returned as-is without launching `claude` or emitting an `exit 42` fallback bundle**: follow the returned `action` (`USE_READ_ONLY_OR_DISABLE_REDACTION`, `UPDATE_ENGLISH_BRIEF_AND_RETRY`, `START_NEW_CLAUDE_SESSION`, `REVIEW_REDACTION_STATE`) and retry. |
 
 *(Installer `install/install.py` exit codes: `0` success, `1` runtime error, `2` invalid arguments, `3` unmanaged target directory conflict, `4` integrity verification failure.)*
 
@@ -151,7 +154,7 @@ See **[`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md)**, **[`docs/ARCHITECTUR
 ## Security
 
 - **`bypassPermissions` Warning**: In `workspace-write` mode, `claude-exec` defaults to `--permission-mode bypassPermissions` so headless background runs do not hang on interactive TTY prompts (`--sandbox read-only` uses `plan`). Run write tasks only in trusted repositories, or set `CCG_CLAUDE_WRITE_PERMISSION_MODE=acceptEdits` to tighten permissions.
-- **Secrets & Privacy**: Never commit API keys, `.env` files, `auth.json`, or `<workdir>/.ccg/` state directories. Account emails in `route` / `doctor` are masked by default (`CCG_SHOW_EMAIL=0`), and both optional guards default to `off`.
+- **Secrets & Privacy**: Never commit API keys, `.env` files, `auth.json`, or `<workdir>/.ccg/` state directories. Account emails in `route` / `doctor` are masked by default (`CCG_SHOW_EMAIL=0`), and both optional guards default to `off`. If you opt into open-source `CCG_CLAUDE_ISOLATION_GUARD=redact`, note that it protects prompts and auto-injected context only — workspace files on disk remain unprotected (see [`SECURITY.md`](./SECURITY.md)).
 - See **[`SECURITY.md`](./SECURITY.md)** for vulnerability reporting and threat notes.
 
 ---

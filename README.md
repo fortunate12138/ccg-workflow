@@ -126,7 +126,9 @@ $ccg 帮我重构订单状态机模块，补齐边界单元测试并做一次严
 - **外部 Gemini 降级与可选安全策略**：
   - `CCG_ALLOW_EXTERNAL_GEMINI`：控制是否允许路由或降级到外部 `gemini-api` CLI（默认未设置遵循 Phase 2 决议 `off`/`review_only`/`all`；可设 `0`/`off`/`false` 完全禁用、`review_only` 仅审查可用、`1`/`on`/`true`/`all` 全部允许）；
   - `CCG_CODEX_ACCOUNT_GUARD=personal`（默认 `off`）：限制仅在个人 Codex 工作区下调用 Codex CLI；
-  - `CCG_CLAUDE_ISOLATION_GUARD=on`（默认 `off`，或单次传入 `--isolate-claude`）：启用 Claude CLI 基础设施信息（IP / SSH / 国内云标识）隔离分流。
+  - `CCG_CLAUDE_ISOLATION_GUARD=off|on|redact`（默认 `off`；可通过 `--claude-policy off|on|redact|isolate` 或 `--isolate-claude` 按次覆盖）：
+    - `on` / `--isolate-claude`：启用 Claude CLI 基础设施信息（IP / SSH / 国内云标识）隔离分流（`exit 44`）；
+    - `redact`：开源版**仅对提示词与自动注入内容**做脱敏（IANA RFC 5737/3849 与 `10.254.0.0/16` 替身 + `ccg_runner.py english prepare|commit` 纯英文提示词协议），**工作区磁盘文件保持原值未脱敏**（`workspace_files: "unprotected"`）；提示词发生替换时若处于 `--sandbox workspace-write` 会以 `exit 45` 硬停防止替身污染代码，只读运行则附带未脱敏说明。映射库存于工作区外的 `CCG_REDACTION_STATE_DIR`（支持 `CCG_VAULT_FILE` 覆盖）。
 - **跨目录审计与可选沙箱包装器（Sandbox Wrapper）**：
   - `claude-exec --add-dir <dir>`（可重复）：授权跨目录访问外部仓库/目录（在 `--sandbox read-only` 或 `CCG_CLAUDE_SANDBOX=mapped` 下保证只读挂载），按会话持久化并在 `--resume-session` 时自动复用；
   - `CCG_CLAUDE_SANDBOX=off|mapped`（默认 `off` 对标准 `claude` 零改动；设为 `mapped` 时配合 `CCG_CLAUDE_SANDBOX_*` 适配自定义容器/bwrap 路径映射沙箱包装器，另有 `CCG_CLAUDE_PROBE_TIMEOUT_SCALE` 可调整 CLI 探测超时倍率）。
@@ -141,14 +143,15 @@ $ccg 帮我重构订单状态机模块，补齐边界单元测试并做一次严
 | :---: | :--- | :--- |
 | `42` | 本地 Claude CLI 或 Codex CLI 触发限流、额度耗尽或处于冷却期 | 输出 `quota_exhausted: true`、`fallback_engine` 与 `fallback_prompt_file`，自动无缝切换至下一级降级引擎。 |
 | `43` | 子 CLI 输出 `<CCG_DECISION>` 请求用户确认架构/模糊需求 | 保存 `.ccg/decisions/pending.json` 并暂停提问；用户回答经 `decide` 记录后通过 `--resume-session` 原会话无损恢复。 |
-| `44` | 启用基础设施信息隔离 Guard（`CCG_CLAUDE_ISOLATION_GUARD=on` 或 `--isolate-claude`）命中规则，或同时传入互斥的 `--sanitized-consult` 与 `--add-dir` | 在启动 `claude` 前拦截，自动转交 Gemini 或非 Claude 宿主直接执行。 |
+| `44` | 启用基础设施信息隔离 Guard（`CCG_CLAUDE_ISOLATION_GUARD=on`、`--isolate-claude`、`--claude-policy isolate` 或旧隔离锁），或参数互斥（如 `--sanitized-consult` + `--add-dir`、`--isolate-claude` + `--claude-policy off\|redact`） | 在启动 `claude` 前拦截：策略隔离自动转交 Gemini 或非 Claude 宿主执行；参数冲突返回 `action: "CORRECT_ARGUMENTS_AND_RETRY"`。 |
+| `45` | `redact` 提示词脱敏守卫拦截：写模式存在替换（`redacted_workspace_write`）、英文 Brief 缺失/过期/含正文中文或替身不匹配、`vault_generation_changed`、映射池耗尽或映射库路径不安全 | **原样返回，不启动 `claude`，也不触发 `exit 42` 降级**：按 `action`（如 `USE_READ_ONLY_OR_DISABLE_REDACTION`、`UPDATE_ENGLISH_BRIEF_AND_RETRY`、`START_NEW_CLAUDE_SESSION`、`REVIEW_REDACTION_STATE`）处理后重试。 |
 
 ---
 
 ## 安全说明
 
 - **`bypassPermissions` 提示**：为避免无头子进程在后台因交互式权限弹窗挂死，`claude-exec --sandbox workspace-write` 默认向 Claude CLI 传递 `bypassPermissions`（只读审查 `--sandbox read-only` 使用 `plan` 模式）。仅建议在受信任的代码仓库中使用，或通过 `CCG_CLAUDE_WRITE_PERMISSION_MODE=acceptEdits` 收紧写权限。
-- **密钥与隐私保护**：切勿将 API Key、`.env`、`auth.json` 或业务仓库下的 `.ccg/` 状态目录提交至公开 Git 仓库。`route` 与 `doctor` 默认对账号邮箱进行掩码处理（`CCG_SHOW_EMAIL=0`），两个可选 Guard 默认均为 `off`。
+- **密钥与隐私保护**：切勿将 API Key、`.env`、`auth.json` 或业务仓库下的 `.ccg/` 状态目录提交至公开 Git 仓库。`route` 与 `doctor` 默认对账号邮箱进行掩码处理（`CCG_SHOW_EMAIL=0`），两个可选 Guard 默认均为 `off`。若启用开源版 `CCG_CLAUDE_ISOLATION_GUARD=redact`，请注意其仅保护提示词与注入内容，工作区磁盘文件保持原值未受保护（详见 [`SECURITY.md`](./SECURITY.md)）。
 - 更多安全策略与漏洞上报方式请参阅 **[`SECURITY.md`](./SECURITY.md)**。
 
 ---

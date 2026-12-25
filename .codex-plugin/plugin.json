@@ -1,6 +1,6 @@
 {
   "name": "ccg-workflow",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Multi-model /ccg workflow for Antigravity, Claude Code & Codex: lead architecture planning, disjoint-file parallel execution, cross-model review, and disk-backed checkpoints.",
   "author": {
     "name": "fortunate12138",
