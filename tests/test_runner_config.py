@@ -161,13 +161,14 @@ class RunnerConfigTests(RunnerCase):
                "PATH": os.pathsep.join(["", ".", str(self.home), str(target), str(nested),
                                         str(alias), str(local_bin), self.env["PATH"]])}
         report = self.data("doctor", "--workdir", target, cwd=self.home, env=env)
-        self.assertEqual(report["claude_cli"]["bin"], str(expected["claude"]))
-        self.assertEqual(report["codex_bin"], str(expected["codex"]))
-        self.assertEqual(report["gemini_api_cli"]["bin"], str(expected["gemini-api"]))
+        self.assertEqual(os.path.normcase(report["claude_cli"]["bin"]), os.path.normcase(str(expected["claude"])))
+        self.assertEqual(os.path.normcase(report["codex_bin"]), os.path.normcase(str(expected["codex"])))
+        self.assertEqual(os.path.normcase(report["gemini_api_cli"]["bin"]), os.path.normcase(str(expected["gemini-api"])))
         self.assertFalse((self.home / "probed").exists())
         env["PATH"] = os.pathsep.join([str(self.home), str(local_bin), self.env["PATH"]])
         binaries = self.config(cwd=self.home, env=env)["binaries"]
-        self.assertEqual({Path(binary).parent for binary in binaries.values()}, {local_bin})
+        self.assertEqual({os.path.normcase(str(Path(binary).parent)) for binary in binaries.values()},
+                         {os.path.normcase(str(local_bin))})
         self.assertFalse((self.home / "probed").exists())
 
     def test_auto_probe_skips_cwd_descendants_and_project_symlinks(self):

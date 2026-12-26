@@ -50,6 +50,7 @@ class InstallerTests(unittest.TestCase):
         self.skill = self.source / "skills/ccg"
         self.targets = {name: self.home / path for name, path in TARGETS.items()}
         self.env = dict(os.environ, HOME=str(self.temp), USERPROFILE=str(self.temp),
+                        PYTHONDONTWRITEBYTECODE="1",
                         ANTIGRAVITY_GEMINI_DIR=str(self.temp / "ag-env"),
                         CLAUDE_CONFIG_DIR=str(self.temp / "cc-env"),
                         CODEX_HOME=str(self.temp / "cx-env"))

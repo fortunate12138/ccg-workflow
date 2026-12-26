@@ -5427,10 +5427,13 @@ class _Vault:
         if len(home) > 3:
             for match in re.finditer(re.escape(home) + r"(?![a-zA-Z0-9_.-])", text):
                 spans.append((*match.span(), "HOME", None))
-        login = _env_str("USERNAME" if os.name == "nt" else "USER")
-        if login and login.lower() not in ("user", "root", "admin", "administrator"):
-            for match in re.finditer(r"(?<![a-zA-Z0-9_.-])" + re.escape(login) + r"(?![a-zA-Z0-9_.-])", text):
-                spans.append((*match.span(), "USER", None))
+        seen_logins = set()
+        for login_key in ("USERNAME", "USER", "LOGNAME"):
+            login = _env_str(login_key)
+            if login and login.lower() not in ("user", "root", "admin", "administrator") and login not in seen_logins:
+                seen_logins.add(login)
+                for match in re.finditer(r"(?<![a-zA-Z0-9_.-])" + re.escape(login) + r"(?![a-zA-Z0-9_.-])", text):
+                    spans.append((*match.span(), "USER", None))
         for match in _TOKEN.finditer(text):
             if match["ip"]:
                 spans.append((*match.span(), "IP", match))
@@ -6728,6 +6731,7 @@ def _untracked_review_diff(workdir: Path, remaining: int) -> tuple[str, bool, li
                 clipped = len(data) > file_limit
                 # A truncated preview may end in the middle of a multibyte character.
                 content = codecs.getincrementaldecoder("utf-8")().decode(data[:file_limit], final=not clipped)
+                content = content.replace("\r\n", "\n").replace("\r", "\n")
                 section = f"\n+++ untracked: {name}\n{content}\n"
                 if clipped:
                     section += "... [file truncated] ...\n"

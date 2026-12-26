@@ -127,8 +127,9 @@ class RedactionTests(RunnerCase):
         vault, = self.folder.glob("*.json")
         self.assertNotIn(key, vault.read_text(encoding="utf-8"))
         self.assertNotIn(self.project, vault.parents)
-        self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(vault.stat().st_mode), 0o600)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(vault.stat().st_mode), 0o600)
 
     def test_write_guard_before_probe_or_fallback(self):
         for args in ((), ("--sandbox", "workspace-write"), ("--permission-mode", "plan")):
