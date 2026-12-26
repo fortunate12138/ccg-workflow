@@ -2,9 +2,9 @@ import json
 from pathlib import Path
 
 if __package__:
-    from ._helpers import POSIX_STUBS, RunnerCase
+    from ._helpers import RunnerCase
 else:
-    from _helpers import POSIX_STUBS, RunnerCase
+    from _helpers import RunnerCase
 
 
 class RunnerWorkflowTests(RunnerCase):
@@ -183,7 +183,6 @@ class RunnerWorkflowTests(RunnerCase):
             self.assertEqual(result["error"], "external_gemini_not_authorized")
         self.assertTrue(self.data("status")["external_gemini_allowed"])
 
-    @POSIX_STUBS
     def test_review_only_allows_review_but_blocks_gemini_exec(self):
         self.git("init", "-q")
         self.data("init", "--goal", "review")
@@ -195,10 +194,10 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertTrue(self.data("gemini-review", "--harness", "codex", env=env)["ok"])
         self.assertTrue((self.home / "gemini-api.stdin").exists())
 
-    @POSIX_STUBS
     def test_gemini_uncommitted_reviews_new_text_and_skips_non_sources(self):
         self.git("init", "-q")
         self.data("init", "--goal", "review")
+        self.data("decide", "--external-gemini", "review_only")
         (self.project / ".git" / "info" / "exclude").write_text("ignored.txt\n", encoding="utf-8")
         (self.project / "新 file.py").write_text("print('added')\n", encoding="utf-8")
         (self.project / "ignored.txt").write_text("excluded data", encoding="utf-8")
@@ -208,17 +207,18 @@ class RunnerWorkflowTests(RunnerCase):
         (self.state.parent / "private.txt").write_text("internal state", encoding="utf-8")
         outside = self.home / "outside"
         outside.write_text("outside data", encoding="utf-8")
-        (self.project / "link").symlink_to(outside)
+        has_link = self.symlink(self.project / "link", outside)
         env = {"GEMINI_API_KEY": "example"}
         result = self.data("gemini-review", "--mode", "uncommitted", env=env)
         prompt_file = self.home / "gemini-api.stdin"
         prompt = prompt_file.read_text(encoding="utf-8")
         self.assertGreater(result["diff_chars"], 0)
         self.assertFalse(result["diff_truncated"])
-        self.assertEqual(result["skipped_untracked_count"], 4)
-        self.assertEqual({item["path"]: item["reason"] for item in result["skipped_untracked_files"]}, {
-            "binary.dat": "binary", "control.dat": "binary", "invalid.dat": "invalid_utf8", "link": "symlink",
-        })
+        expected = {"binary.dat": "binary", "control.dat": "binary", "invalid.dat": "invalid_utf8"}
+        if has_link:
+            expected["link"] = "symlink"
+        self.assertEqual(result["skipped_untracked_count"], len(expected))
+        self.assertEqual({item["path"]: item["reason"] for item in result["skipped_untracked_files"]}, expected)
         self.assertIn("+++ untracked: 新 file.py\nprint('added')", prompt)
         self.assertNotIn("当前无未提交代码差异", prompt)
         for excluded in ("excluded data", "binary.dat", "control.dat", "invalid.dat", "internal state",
@@ -229,7 +229,6 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertEqual(staged["skipped_untracked_count"], 0)
         self.assertNotIn("+++ untracked:", prompt_file.read_text(encoding="utf-8"))
 
-    @POSIX_STUBS
     def test_skipped_untracked_sources_are_reported_locally_even_with_empty_diff(self):
         self.git("init", "-q")
         path = self.project / "src" / "tokenizer.py"
@@ -252,7 +251,6 @@ class RunnerWorkflowTests(RunnerCase):
         for fragment in ("1 个", "本地", "src/tokenizer.py", "sensitive_name"):
             self.assertIn(fragment, report)
 
-    @POSIX_STUBS
     def test_untracked_plaintext_credentials_never_enter_review_content(self):
         self.git("init", "-q")
         sample = "sample-value"
@@ -286,7 +284,6 @@ class RunnerWorkflowTests(RunnerCase):
             self.assertNotIn(sample, text)
             self.assertNotIn("private preview", text)
 
-    @POSIX_STUBS
     def test_untracked_unquoted_placeholders_remain_reviewable(self):
         self.git("init", "-q")
         placeholders = (
@@ -299,7 +296,6 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertEqual(result["skipped_untracked_files"], [])
         self.assertIn(content, (self.home / "gemini-api.stdin").read_text(encoding="utf-8"))
 
-    @POSIX_STUBS
     def test_credential_in_filename_is_masked_in_local_skip_list(self):
         self.git("init", "-q")
         key = "sk-" + "x" * 24
@@ -311,7 +307,6 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertNotIn(key, Path(result["review_path"]).read_text(encoding="utf-8"))
         self.assertNotIn(key, (self.home / "gemini-api.stdin").read_text(encoding="utf-8"))
 
-    @POSIX_STUBS
     def test_untracked_review_omits_sensitive_names_and_credentials_before_clipping(self):
         self.git("init", "-q")
         names = (
@@ -347,7 +342,6 @@ class RunnerWorkflowTests(RunnerCase):
         for name in (".env.example", ".example.env"):
             self.assertIn(f"+++ untracked: {name}\nsample values", prompt)
 
-    @POSIX_STUBS
     def test_untracked_review_omits_previews_when_scan_limit_is_exceeded(self):
         self.git("init", "-q")
         (self.project / "huge.txt").write_bytes(b"unscanned preview" + b"x" * (1024 * 1024))
@@ -358,12 +352,12 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertIn("[skipped oversized untracked file: huge.txt]", prompt)
         self.assertNotIn("unscanned preview", prompt)
 
-    @POSIX_STUBS
     def test_gemini_untracked_previews_respect_file_and_total_limits(self):
         self.git("init", "-q")
         tracked = self.project / "tracked.py"
         tracked.write_text("before\n", encoding="utf-8")
         self.git("add", "tracked.py")
+        self.git("-c", "user.name=Test", "-c", "user.email=user@example.com", "commit", "-qm", "fixture")
         tracked.write_text("after\n", encoding="utf-8")
         for index in range(10):
             (self.project / f"file{index}.txt").write_text("文" * 20000 + "end marker", encoding="utf-8")
@@ -408,7 +402,7 @@ class RunnerWorkflowTests(RunnerCase):
         self.assertEqual(status["harness"], "codex")
         decisions = Path(status["decisions_file"]).read_text(encoding="utf-8")
         self.assertIn("sqlite", decisions)
-        self.assertIn("offline only", decisions)
+        self.assertIn("offline only", Path(status["notes_file"]).read_text(encoding="utf-8"))
         brief = self.cli("resume", "--new-lead-model", "host", "--reason", "manual",
                          env={"CLAUDECODE": "1"})
         self.assertIn("**Harness**: `codex` (state)", brief)
@@ -459,7 +453,6 @@ class RunnerWorkflowTests(RunnerCase):
         self.data("checkpoint", "--phase", "4_review")
         self.assertIn("custom-neon", self.cli("resume", env={"CCG_NEON_MODEL": "custom-neon"}))
 
-    @POSIX_STUBS
     def test_exit_43_records_and_resolves_real_pending_decision(self):
         self.account()
         self.data("init", "--goal", "decision", "--harness", "claude-code")

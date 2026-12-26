@@ -20,6 +20,7 @@ MANIFEST = ".ccg-install.json"
 BEGIN = b"<!-- BEGIN ccg-workflow (managed by install.py) -->"
 END = b"<!-- END ccg-workflow -->"
 RUNNER = Path("scripts/ccg_runner.py")
+SHARED_MODULES = (Path("scripts/ccg_state.py"), Path("scripts/ccg_roles.py"))
 TARGETS = {
     "antigravity": ".gemini/config/plugins/ccg-workflow",
     "claude-code": ".claude/skills/ccg",
@@ -33,7 +34,7 @@ def put(path, content):
 
 
 def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8", errors="replace"))
 
 
 class InstallerTests(unittest.TestCase):
@@ -55,6 +56,8 @@ class InstallerTests(unittest.TestCase):
         put(self.source / "plugin.json", '{"version":"9.8.7"}')
         put(self.skill / "SKILL.md", "a sample skill")
         put(self.skill / RUNNER, "#!/usr/bin/env python3\n")
+        for module in SHARED_MODULES:
+            put(self.skill / module, f"# sample {module.name}\n")
         put(self.skill / "references/template.md", "template")
         put(self.source / "LICENSE", "sample license")
         for name in ("claude-code/CLAUDE", "codex/AGENTS"):
@@ -67,17 +70,21 @@ class InstallerTests(unittest.TestCase):
         else:
             self.assertIn("--target", command)
         process = subprocess.run(command, cwd=self.temp, env=self.env, capture_output=True,
-                                 text=True, encoding="utf-8", timeout=30)
+                                 encoding="utf-8", errors="replace", timeout=30)
         self.assertEqual(process.returncode, code, (command, process.stdout, process.stderr))
         if code == 2:
             self.assertIn("error:", process.stderr)
             return
         data = json.loads(process.stdout)
-        self.assertEqual(set(data), {"action", "dry_run", "results"})
+        if data.get("status") == "no_targets":
+            self.assertEqual(set(data), {"action", "dry_run", "results", "status", "message"})
+        else:
+            self.assertEqual(set(data), {"action", "dry_run", "results"})
         self.assertEqual(data["dry_run"], "--dry-run" in command)
         for entry in data["results"]:
             self.assertEqual(set(entry), {"harness", "target", "mode", "status", "files",
-                                           "backup", "managed_blocks", "rules_snippet_path", "warnings"})
+                                           "backup", "backed_up_files", "rollback", "managed_blocks",
+                                           "rules_snippet_path", "warnings"})
         return data
 
     def one(self, harness, *args, **kwargs):
@@ -101,7 +108,8 @@ class InstallerTests(unittest.TestCase):
         for harness, path in self.targets.items():
             skill = path / "skills/ccg" if harness == "antigravity" else path
             self.assertTrue((skill / "SKILL.md").is_file())
-            self.assertTrue((skill / RUNNER).is_file())
+            for script in (RUNNER, *SHARED_MODULES):
+                self.assertTrue((skill / script).is_file())
             if os.name == "posix":
                 self.assertEqual(stat.S_IMODE((skill / RUNNER).stat().st_mode), 0o755)
             self.assertFalse((path / "tests").exists())
@@ -122,7 +130,7 @@ class InstallerTests(unittest.TestCase):
         args = ["--home", str(self.home), "--harness", "claude-code", "--json"]
         for action, code in (("install", 0), ("verify", 0), ("uninstall", 0), ("verify", 4)):
             result = subprocess.run([*wrapper, action, *args], cwd=self.temp, env=self.env,
-                                    capture_output=True, timeout=30)
+                                    capture_output=True, encoding="utf-8", errors="replace", timeout=30)
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertEqual(json.loads(result.stdout)["action"], action)
         self.assertFalse(self.targets["claude-code"].exists())
@@ -152,7 +160,8 @@ class InstallerTests(unittest.TestCase):
                 result = self.one(harness)
                 self.assertEqual(Path(result["target"]), target)
                 self.assertEqual(result["status"], "installed")
-                expected = {"SKILL.md", RUNNER.as_posix(), "references/template.md"}
+                expected = {"SKILL.md", "references/template.md"}
+                expected.update(path.as_posix() for path in (RUNNER, *SHARED_MODULES))
                 if harness == "antigravity":
                     expected = {"skills/ccg/" + p for p in expected} | extras | {"plugin.json"}
                     self.assertIsNone(result["rules_snippet_path"])
@@ -191,6 +200,18 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual({r["harness"] for r in results}, {"antigravity", "claude-code"})
         self.assertFalse(self.targets["codex"].exists())
         self.cli("--target", custom, code=2)
+
+    def test_verify_auto_without_targets(self):
+        result = self.cli("verify", "--harness", "auto", code=4)
+        self.assertEqual(result["status"], "no_targets")
+        self.assertEqual(result["results"], [])
+        process = subprocess.run([sys.executable, str(self.script), "verify", "--home", str(self.home)],
+                                 cwd=self.temp, env=self.env, capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=30)
+        self.assertEqual(process.returncode, 4)
+        self.assertIn("No existing harness configuration found", process.stdout)
+        self.assertIn(result["message"], process.stdout)
+        self.assertFalse(self.home.exists())
 
     def test_config_environment_with_explicit_temp_target(self):
         for harness, variable, rule in (("claude-code", "CLAUDE_CONFIG_DIR", "CLAUDE.md"),
@@ -259,7 +280,9 @@ class InstallerTests(unittest.TestCase):
         self.one("codex", "verify", code=4)
         put(target / "private/keep.txt", "mine")
         (self.skill / "references/template.md").unlink()
-        self.one("codex")
+        repaired = self.one("codex")
+        self.assertEqual([entry["path"] for entry in repaired["backed_up_files"]], ["SKILL.md"])
+        self.assertEqual(Path(repaired["backed_up_files"][0]["backup_path"]).read_bytes(), b"tampered")
         self.one("codex", "verify")
         self.assertFalse((target / "references").exists())
         manifest = read_json(target / MANIFEST)
@@ -270,6 +293,157 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((target / MANIFEST).exists())
         self.assertEqual((target / "private/keep.txt").read_bytes(), b"mine")
         self.one("codex", "uninstall")
+
+    def test_upgrade_and_uninstall_back_up_local_edits(self):
+        target = self.targets["codex"]
+        obsolete = "references/template.md"
+        module = SHARED_MODULES[0].as_posix()
+        self.assertEqual(self.one("codex")["backed_up_files"], [])
+        put(target / obsolete, b"edited obsolete\xff\r\n")
+        put(target / module, b"edited module\xff\r\n")
+        (self.skill / obsolete).unlink()
+
+        planned = self.one("codex", "--dry-run")
+        self.assertEqual(planned["backed_up_files"], [])
+        self.assertFalse(list(target.parent.glob("ccg.edits-*")))
+        result = self.one("codex")
+        backups = result["backed_up_files"]
+        self.assertEqual([entry["path"] for entry in backups], [obsolete, module])
+        obsolete_backup, module_backup = (Path(entry["backup_path"]) for entry in backups)
+        root = module_backup.parent.parent
+        self.assertEqual(root.parent, target.parent)
+        self.assertRegex(root.name, r"^ccg\.edits-\d{8}T\d{12}Z$")
+        self.assertEqual(obsolete_backup, root / obsolete)
+        self.assertEqual(obsolete_backup.read_bytes(), b"edited obsolete\xff\r\n")
+        self.assertEqual(module_backup.read_bytes(), b"edited module\xff\r\n")
+        self.assertEqual((target / module).read_bytes(), (self.skill / module).read_bytes())
+        self.assertFalse((target / obsolete).exists())
+
+        put(target / module, b"another edit\0")
+        planned = self.one("codex", "uninstall", "--dry-run")
+        self.assertEqual(planned["backed_up_files"], [])
+        self.assertEqual((target / module).read_bytes(), b"another edit\0")
+        result = self.one("codex", "uninstall", "--force", "--no-backup")
+        self.assertFalse(target.exists())
+        self.assertEqual([entry["path"] for entry in result["backed_up_files"]], [module])
+        uninstall_backup = Path(result["backed_up_files"][0]["backup_path"])
+        self.assertEqual(uninstall_backup.read_bytes(), b"another edit\0")
+        self.assertEqual(module_backup.read_bytes(), b"edited module\xff\r\n")
+
+    def test_upgrade_hashless_legacy_entry_preserves_its_bytes(self):
+        target = self.targets["codex"]
+        self.one("codex")
+        path = target / MANIFEST
+        legacy = read_json(path)
+        skill = next(entry for entry in legacy["files"] if entry["path"] == "SKILL.md")
+        del skill["sha256"]
+        put(path, json.dumps(legacy))
+        put(target / "SKILL.md", b"legacy local edit\xff")
+        self.one("codex", "verify", code=4)
+
+        upgraded = self.one("codex")
+        self.assertEqual([entry["path"] for entry in upgraded["backed_up_files"]], ["SKILL.md"])
+        self.assertEqual(Path(upgraded["backed_up_files"][0]["backup_path"]).read_bytes(), b"legacy local edit\xff")
+        self.one("codex", "verify")
+
+    def test_uninstall_backs_up_modified_symlink_contents(self):
+        target = self.targets["codex"]
+        installed = self.one("codex", "--mode", "symlink")
+        if installed["mode"] != "symlink":
+            self.skipTest("Windows symlinks unavailable")
+        module = SHARED_MODULES[0]
+        self.assertTrue((target / module).is_symlink())
+        put(self.skill / module, b"edited through symlink\xff")
+        self.one("codex", "verify", code=4)
+        result = self.one("codex", "uninstall")
+        entry, = result["backed_up_files"]
+        self.assertEqual(entry["path"], module.as_posix())
+        backup = Path(entry["backup_path"])
+        self.assertFalse(backup.is_symlink())
+        self.assertFalse(target.exists())
+        self.assertEqual((self.skill / module).read_bytes(), b"edited through symlink\xff")
+        put(self.skill / module, "next source revision")
+        self.assertEqual(backup.read_bytes(), b"edited through symlink\xff")
+
+    def test_upgrade_staging_failure_leaves_previous_installation_untouched(self):
+        target = self.targets["codex"]
+        self.one("codex")
+        put(self.source / "LICENSE", "replacement license")
+        original = {path: path.read_bytes() for path in target.rglob("*") if path.is_file()}
+        main = runpy.run_path(str(self.script))["main"]
+        write_text = Path.write_text
+
+        def fail_manifest_write(path, data, **kwargs):
+            if path.name == MANIFEST:
+                write_text(path, "{", **kwargs)
+                raise OSError("injected partial manifest write")
+            return write_text(path, data, **kwargs)
+
+        output = io.StringIO()
+        with patch.object(Path, "write_text", fail_manifest_write), patch("sys.stdout", output):
+            code = main(["install", "--harness", "codex", "--home", str(self.home), "--json"])
+        self.assertEqual(code, 1)
+        result, = json.loads(output.getvalue())["results"]
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["rollback"], "not_needed")
+        self.assertIn("injected partial manifest write", result["warnings"])
+        self.assertEqual({path: path.read_bytes() for path in target.rglob("*") if path.is_file()}, original)
+        self.assertFalse(list(target.parent.glob(".ccg-install-*")))
+        self.one("codex", "verify")
+
+    def test_upgrade_rolls_back_payload_manifest_and_rules_on_write_failures(self):
+        target = self.targets["codex"]
+        rules = self.home / ".codex/AGENTS.md"
+        put(rules, b"keep these rules\xff\r\n")
+        self.one("codex", "--write-rules")
+        put(target / "SKILL.md", b"local skill edit\xff")
+        put(target / "private/keep", b"unrelated\0")
+        put(self.source / "LICENSE", "replacement license")
+        put(self.skill / "new/deep/tool", "new tool")
+        (self.skill / "references/template.md").unlink()
+        (self.skill / SHARED_MODULES[0]).write_bytes(b"new state")
+        put(self.source / "harness/codex/AGENTS.snippet.md", "updated rules")
+        original_rules = rules.read_bytes()
+
+        def snapshot():
+            return {path.relative_to(target): path.read_bytes() if path.is_file() else None
+                    for path in target.rglob("*")}
+
+        original = snapshot()
+        main = runpy.run_path(str(self.script))["main"]
+        replace = Path.replace
+        for failure in ("second payload file", "manifest", "rules"):
+            with self.subTest(failure=failure):
+                written = []
+
+                def fail_replace(path, destination):
+                    if destination == target / MANIFEST and failure == "manifest":
+                        raise OSError("injected manifest failure")
+                    if destination.is_relative_to(target) and len(written) == 1 and failure == "second payload file":
+                        raise PermissionError("injected payload failure")
+                    replaced = replace(path, destination)
+                    written.append(destination)
+                    if destination == rules and failure == "rules":
+                        raise OSError("injected rules failure")
+                    return replaced
+
+                output = io.StringIO()
+                with patch.object(Path, "replace", fail_replace), patch("sys.stdout", output):
+                    code = main(["install", "--harness", "codex", "--home", str(self.home), "--write-rules", "--json"])
+                self.assertEqual(code, 1)
+                self.assertIn(target / "LICENSE", written)
+                result, = json.loads(output.getvalue())["results"]
+                self.assertEqual(result["status"], "error")
+                self.assertEqual(result["rollback"], "restored")
+                self.assertIn("injected", " ".join(result["warnings"]))
+                self.assertEqual(snapshot(), original)
+                self.assertEqual(rules.read_bytes(), original_rules)
+                self.assertFalse(list(self.home.rglob(".ccg-install-*")))
+                backup, = result["backed_up_files"]
+                self.assertEqual(Path(backup["backup_path"]).read_bytes(), original[Path("SKILL.md")])
+
+        self.one("codex", "--write-rules")
+        self.one("codex", "verify")
 
     def test_upgrade_unmanaged_files_require_force_and_full_backup(self):
         target = self.targets["codex"]
@@ -513,7 +687,8 @@ class InstallerTests(unittest.TestCase):
     def test_required_and_optional_source_files(self):
         (self.source / "LICENSE").unlink()
         self.one("antigravity")
-        for path in (self.source / "plugin.json", self.skill / "SKILL.md", self.skill / RUNNER):
+        for path in (self.source / "plugin.json", self.skill / "SKILL.md",
+                     *(self.skill / script for script in (RUNNER, *SHARED_MODULES))):
             content = path.read_bytes()
             path.unlink()
             self.one("codex", code=1)
@@ -642,23 +817,37 @@ class InstallerTests(unittest.TestCase):
         self.one("codex", "uninstall", code=1)
         self.assertTrue((path.parent / "SKILL.md").exists())
 
-    def test_verify_requires_runner_on_disk_and_in_manifest(self):
+    def test_verify_requires_runner_and_shared_modules_on_disk_and_in_manifest(self):
         self.cli("--harness", "all")
         for harness, target in self.targets.items():
-            with self.subTest(harness=harness):
-                name = "skills/ccg/" + RUNNER.as_posix() if harness == "antigravity" else RUNNER.as_posix()
-                runner = target / name
-                put(runner, "tampered")
-                self.one(harness, "verify", code=4)
-                runner.unlink()
-                self.one(harness, "verify", code=4)
-                self.one(harness)
-                self.one(harness, "verify")
-                manifest = read_json(target / MANIFEST)
-                manifest["files"] = [item for item in manifest["files"] if item["path"] != name]
-                put(target / MANIFEST, json.dumps(manifest))
-                result = self.one(harness, "verify", code=4)
-                self.assertIn(name, str(result["warnings"]))
+            prefix = Path("skills/ccg") if harness == "antigravity" else Path()
+            manifest_path = target / MANIFEST
+            for script in (RUNNER, *SHARED_MODULES):
+                with self.subTest(harness=harness, script=script):
+                    name = (prefix / script).as_posix()
+                    installed = target / name
+                    record = next(item for item in read_json(manifest_path)["files"] if item["path"] == name)
+                    self.assertEqual(record["sha256"], hashlib.sha256(installed.read_bytes()).hexdigest())
+                    put(installed, "tampered")
+                    self.assertIn(name, str(self.one(harness, "verify", code=4)["warnings"]))
+                    installed.unlink()
+                    self.assertIn(name, str(self.one(harness, "verify", code=4)["warnings"]))
+                    self.one(harness)
+                    self.one(harness, "verify")
+
+                    manifest = read_json(manifest_path)
+                    manifest["files"] = [item for item in manifest["files"] if item["path"] != name]
+                    put(manifest_path, json.dumps(manifest))
+                    self.assertIn(name, str(self.one(harness, "verify", code=4)["warnings"]))
+                    installed.unlink()
+                    # Older releases did not include the shared modules.
+                    upgraded = self.one(harness)
+                    self.assertIn(record, upgraded["files"])
+                    self.one(harness, "verify")
+
+            removed = self.one(harness, "uninstall")
+            self.assertEqual(removed["backed_up_files"], [])
+            self.assertFalse(target.exists())
 
     def test_uninstall_rejects_unsafe_manifest_before_deleting(self):
         self.one("codex", "--write-rules")

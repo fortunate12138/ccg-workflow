@@ -1,44 +1,37 @@
 name: CI
 
-on: [push, pull_request]
+"on":
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: Run all 10 test combinations. Uncheck for static checks only on a branch.
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            python: "3.9"
-          - os: ubuntu-latest
-            python: "3.10"
-          - os: ubuntu-latest
-            python: "3.11"
-          - os: ubuntu-latest
-            python: "3.12"
-          - os: macos-latest
-            python: "3.10"
-          - os: macos-latest
-            python: "3.12"
-          - os: windows-latest
-            python: "3.9"
-          - os: windows-latest
-            python: "3.10"
-          - os: windows-latest
-            python: "3.11"
-          - os: windows-latest
-            python: "3.12"
+  # Run repository-wide checks once for every trigger.
+  static-checks:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+          python-version: "3.12"
       - name: Scan for leaks
         run: python tools/leak_scan.py .
       - name: Check all five manifests
@@ -61,10 +54,16 @@ jobs:
           assert not ag["logo"].startswith(("/", "http")) and len(ag["suggestedPrompts"]) <= 3
           versions = {ag["version"], cc["version"], cm["plugins"][0]["version"],
                       cx["version"], am["plugins"][0]["version"]}
-          assert versions == {"1.5.0"}, versions
+          assert versions == {"1.6.0"}, versions
           assert cm["plugins"][0]["source"] == "./"
           assert cx["skills"].rstrip("/") == "./skills"
           print("manifests OK")
+      - name: Compile Python sources
+        run: python -m compileall -q install skills tests tools
+      - name: Import shared state and role modules
+        env:
+          PYTHONPATH: skills/ccg/scripts
+        run: python -c "import ccg_state, ccg_roles"
       - name: Smoke test all three installers
         shell: python
         run: |
@@ -76,3 +75,72 @@ jobs:
               for action in ("install", "verify", "uninstall"):
                   subprocess.run([sys.executable, "install/install.py", action, "--harness",
                                   "all", "--home", home, "--write-rules", "--yes"], check=True)
+
+  # Fast feedback for pull requests and pushes to main.
+  test:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    steps: &test-steps
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        if: matrix.python != '3.9' || matrix.os == 'windows-latest'
+        with:
+          python-version: ${{ matrix.python }}
+      # uv provides Python 3.9 on Ubuntu 26.04 and current macOS arm64 runners.
+      - name: Set up Python 3.9 with uv
+        if: matrix.python == '3.9' && matrix.os != 'windows-latest'
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.1"
+          python-version: ${{ matrix.python }}
+          activate-environment: true
+          enable-cache: false
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  # The weekly, release tag, and default manual runs cover the full matrix.
+  test-full-matrix:
+    if: >-
+      github.event_name == 'schedule' ||
+      startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name == 'workflow_dispatch' && inputs.full_matrix != false)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.10"
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.9"
+          - os: macos-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.9"
+          - os: windows-latest
+            python: "3.10"
+          - os: windows-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.12"
+    steps: *test-steps

@@ -9,9 +9,9 @@ import sys
 from unittest.mock import patch
 
 if __package__:
-    from ._helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from ._helpers import RUNNER, RunnerCase
 else:
-    from _helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from _helpers import RUNNER, RunnerCase
 
 
 MAPPED = {"CCG_CLAUDE_SANDBOX": "mapped"}
@@ -84,7 +84,10 @@ class ClaudeDirectoryTests(RunnerCase):
             with self.subTest(path=invalid):
                 proc = self.run_cli(*EXEC, "audit", "--add-dir", invalid, code=2)
                 self.assertIn("--add-dir", proc.stderr)
-                self.assertEqual(proc.stdout, "")
+                result = json.loads(proc.stdout)
+                self.assertEqual(result["error"], "invalid_add_dir")
+                self.assertFalse(result["started"])
+                self.assertIsNone(result["child_exit_code"])
                 self.assertFalse((self.home / "claude.version").exists())
 
     def test_sanitized_consult_blocks_add_dir_even_with_guard_off(self):
@@ -103,7 +106,6 @@ class ClaudeDirectoryTests(RunnerCase):
             self.assertEqual(self.state.read_bytes(), original)
         self.assertFalse((self.home / "claude.version").exists())
 
-    @POSIX_STUBS
     def test_corrected_consult_runs_immediately_after_argument_conflict(self):
         self.data("init", "--goal", "consult")
         args = (*EXEC, "question", "--sanitized-consult", "--sandbox", "read-only")
@@ -111,17 +113,16 @@ class ClaudeDirectoryTests(RunnerCase):
         self.assertEqual(self.data(*args)["exit_code"], 0)
         self.assertFalse(self.data("status")["claude_cli_isolated"])
 
-    @POSIX_STUBS
     def test_direct_passes_unique_absolute_paths_and_preserves_prompt(self):
         first = self.root / "one ref"
         first.mkdir()
         second = self.project / "two"
         second.mkdir()
         link = self.project / "alias"
-        link.symlink_to(first, target_is_directory=True)
+        alias = "alias" if self.symlink(link, first, directory=True) else first
         prompt = f"Review {self.project} against {first} and {second}"
         env = {"CCG_SANDBOX_WORKSPACE_RO": "stale", "CCG_PROXY": "http://proxy.example.com:8080"}
-        result = self.data(*EXEC, prompt, "--sandbox", "read-only", "--add-dir", "alias",
+        result = self.data(*EXEC, prompt, "--sandbox", "read-only", "--add-dir", alias,
                            "--add-dir", ".", "--add-dir", first, "--add-dir", "two", env=env)
         argv = self.child_args("claude")
         self.assertEqual([argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"],
@@ -141,7 +142,6 @@ class ClaudeDirectoryTests(RunnerCase):
         report = Path(result["report_path"]).read_text(encoding="utf-8")
         self.assertIn("**Proxy**: `http://proxy.example.com:8080`", report)
 
-    @POSIX_STUBS
     def test_direct_write_warns_about_add_dirs_in_json_and_report(self):
         self.data("init", "--goal", "audit")
         args = (*EXEC, "update", "--sandbox", "workspace-write", "--harness", "claude-code")
@@ -157,7 +157,6 @@ class ClaudeDirectoryTests(RunnerCase):
                 self.assertIn(warning, report)
                 self.assertIn("--add-dir", report)
 
-    @POSIX_STUBS
     def test_resume_restores_live_session_dirs_and_respects_explicit_override(self):
         self.data("init", "--goal", "audit")
         live, deleted = self.root / "live", self.root / "deleted"
@@ -182,7 +181,6 @@ class ClaudeDirectoryTests(RunnerCase):
         self.assertEqual(state["claude_session_add_dirs"]["session"], [str(deleted)])
         self.assertEqual(state["subtasks"]["follow"]["add_dirs"], [str(deleted)])
 
-    @POSIX_STUBS
     def test_resume_restores_readonly_with_external_dirs_until_explicit_write(self):
         self.data("init", "--goal", "audit")
         ref = self.root / "external"
@@ -206,7 +204,6 @@ class ClaudeDirectoryTests(RunnerCase):
         self.assertIn("bypassPermissions", self.child_args("claude"))
         self.assertEqual(self.data("status")["claude_session_sandboxes"]["session"], "workspace-write")
 
-    @POSIX_STUBS
     def test_resume_task_fallback_and_consult_restriction(self):
         self.data("init", "--goal", "audit")
         self.data(*EXEC, "start", "--add-dir", self.root)
@@ -222,7 +219,6 @@ class ClaudeDirectoryTests(RunnerCase):
         self.assertIn("sanitized_consult_forbids_add_dir", blocked["triggers"])
         self.assertFalse(self.data("status")["claude_cli_isolated"])
 
-    @POSIX_STUBS
     def test_legacy_dirs_require_matching_session_even_when_task_id_matches(self):
         self.data("init", "--goal", "audit")
         state = json.loads(self.state.read_text(encoding="utf-8"))
@@ -234,18 +230,17 @@ class ClaudeDirectoryTests(RunnerCase):
                 self.assertEqual(result["claude_sandbox"]["refs"], {})
                 self.assertNotIn("--add-dir", self.child_args("claude"))
 
-    @POSIX_STUBS
     def test_isolation_scans_add_dir_and_symlink_target_only_when_enabled(self):
         ref = self.root / "internal-42"
         ref.mkdir()
         link = self.project / "alias"
-        link.symlink_to(ref, target_is_directory=True)
+        paths = (ref, link) if self.symlink(link, ref, directory=True) else (ref,)
         patterns = self.root / "patterns"
         patterns.write_text("internal-[0-9]+\n", encoding="utf-8")
         env = {**MAPPED, "CCG_ISOLATION_PATTERNS_FILE": str(patterns)}
         self.data(*EXEC, "check", "--add-dir", ref, env=env)
         env["CCG_CLAUDE_ISOLATION_GUARD"] = "on"
-        for path in (ref, link):
+        for path in paths:
             result = self.data(*EXEC, "check", "--add-dir", path, env=env, code=44)
             self.assertIn("internal-42", result["triggers"])
 
@@ -268,12 +263,11 @@ class ClaudeSandboxConfigTests(RunnerCase):
                                         (MAPPED, "mapped", True), (env, "mapped", False)):
             with self.subTest(mode=mode, enabled=enabled):
                 self.assertEqual(self.config(env=settings)["claude_sandbox"]["mode"], mode)
-                cli = self.data("doctor", env=settings, code=1 if os.name == "nt" else 0)["claude_cli"]
+                cli = self.data("doctor", env=settings)["claude_cli"]
                 self.assertEqual(cli["sandbox"], mode)
                 self.assertIs(cli["file_tools_enabled"], enabled)
 
 
-@POSIX_STUBS
 class ClaudeMappedSandboxTests(RunnerCase):
     def prompt(self):
         return (self.home / "claude.stdin").read_text(encoding="utf-8")
@@ -332,7 +326,8 @@ class ClaudeMappedSandboxTests(RunnerCase):
         first.mkdir()
         second.mkdir()
         link = self.root / "link"
-        link.symlink_to(second, target_is_directory=True)
+        if not self.symlink(link, second, directory=True):
+            link = second
         self.data("decide", "--note", f"See {first}/policy")
         prompt = f"Read {self.project}/src {first}/a {second}/b {link}/c {self.project}-other"
         result = self.data(*EXEC, prompt, "--add-dir", first, "--add-dir", link, "--add-dir", second, env=MAPPED)
@@ -402,7 +397,8 @@ class ClaudeMappedSandboxTests(RunnerCase):
         for path in (safe, sensitive, private):
             path.mkdir(parents=True)
         link = self.root / "alias"
-        link.symlink_to(sensitive, target_is_directory=True)
+        if not self.symlink(link, sensitive, directory=True):
+            link = sensitive
         deny = self.root / "deny"
         deny.write_text(f"{private.parent}\n", encoding="utf-8")
         env = {**MAPPED, "CCG_CLAUDE_SANDBOX_DENY_FILE": str(deny)}
@@ -447,18 +443,17 @@ class ClaudeMappedSandboxTests(RunnerCase):
         self.assertNotIn("Active built-in tools", self.prompt())
 
     def test_unreported_init_tools_are_distinct_from_an_empty_list(self):
-        stub = Path(self.env["CCG_CLAUDE_BIN"])
         for tools in (None, []):
             with self.subTest(tools=tools):
                 event = {"type": "system", "subtype": "init", "session_id": "session"}
                 if tools is not None:
                     event["tools"] = tools
-                stub.write_text(
-                    '#!/bin/sh\nif test "$1" = --version; then echo 1.2.3; exit 0; fi\n'
-                    'cat >/dev/null\n'
-                    f"echo '{json.dumps(event)}'\n"
-                    "echo '{\"type\":\"result\",\"result\":\"ok\"}'\n",
-                    encoding="utf-8",
+                self.stub(
+                    "claude",
+                    "if sys.argv[1:] == ['--version']:\n    print('1.2.3')\n    raise SystemExit(0)\n"
+                    "sys.stdin.read()\n"
+                    f"print({json.dumps(event)!r})\n"
+                    "print('{\"type\":\"result\",\"result\":\"ok\"}')\n",
                 )
                 result = self.data(*EXEC, "inspect", env=MAPPED)
                 self.assertEqual(result["session_id"], "session")

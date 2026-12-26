@@ -1,12 +1,13 @@
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 
 if __package__:
-    from ._helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from ._helpers import RUNNER, RunnerCase, write_stub
 else:
-    from _helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from _helpers import RUNNER, RunnerCase, write_stub
 
 
 class RunnerConfigTests(RunnerCase):
@@ -42,11 +43,11 @@ class RunnerConfigTests(RunnerCase):
         self.assertEqual(set(config["binaries"]), {"claude", "codex", "gemini_api"})
         self.assertIn("antigravity", self.cli("config"))
 
-    def test_external_gemini_environment_overrides_saved_choice(self):
+    def test_external_gemini_environment_only_narrows_saved_choice(self):
         self.data("init", "--goal", "local")
-        self.assertEqual(self.config()["guards"]["allow_external_gemini"], "auto")
+        self.assertEqual(self.config()["guards"]["allow_external_gemini"], "off")
         for saved, override, values in (
-            ("off", "all", ("1", "true", "on", "yes", "all")),
+            ("off", "off", ("1", "true", "on", "yes", "all")),
             ("all", "review_only", ("review", "review_only")),
             ("review_only", "off", ("0", "false", "off", "no")),
         ):
@@ -64,12 +65,12 @@ class RunnerConfigTests(RunnerCase):
         runner = self.home / "skills" / "ccg" / "scripts" / RUNNER.name
         runner.parent.mkdir(parents=True)
         shutil.copyfile(RUNNER, runner)
-        self.assertEqual(self.cli("--version", runner=runner), "1.5.0")
+        self.assertEqual(self.cli("--version", runner=runner), "1.6.0")
         manifest = self.home / "plugin.json"
         manifest.write_text('{"version":"9.8.7"}', encoding="utf-8")
         self.assertEqual(self.cli("--version", runner=runner), "9.8.7")
         manifest.write_text("invalid", encoding="utf-8")
-        self.assertEqual(self.config(runner=runner)["version"], "1.5.0")
+        self.assertEqual(self.config(runner=runner)["version"], "1.6.0")
 
     def test_ide_protection_and_scratch_overrides(self):
         base = self.home / "custom"
@@ -98,7 +99,6 @@ class RunnerConfigTests(RunnerCase):
         env = {"CCG_PROXY": "https://user:private@example.com:8443?key=hidden"}
         self.assertEqual(self.config(env=env)["proxy"], "https://example.com:8443")
 
-    @POSIX_STUBS
     def test_proxy_forwarding_and_explicit_disable(self):
         self.account()
         args = ("codex-exec", "--task-id", "proxy", "--prompt", "test")
@@ -109,13 +109,10 @@ class RunnerConfigTests(RunnerCase):
             self.data(*args, env=env)
             self.assertEqual(self.child_args("codex")[1], "")
 
-    @POSIX_STUBS
     def test_explicit_binaries_win_over_path_and_higher_versions(self):
         overrides = {}
         for key, name in (("CLAUDE", "claude"), ("CODEX", "codex"), ("GEMINI_API", "gemini-api")):
-            path = self.home / ("custom-" + name)
-            path.write_text("#!/bin/sh\necho '0.0.1'\n", encoding="utf-8")
-            path.chmod(0o755)
+            path = write_stub(self.home / ("custom-" + name), "print('0.0.1')\n")
             overrides["CCG_" + key + "_BIN"] = str(path)
         self.assertEqual(self.config(env=overrides)["binaries"], {
             k.lower(): overrides["CCG_" + k + "_BIN"] for k in ("CLAUDE", "CODEX", "GEMINI_API")
@@ -123,22 +120,19 @@ class RunnerConfigTests(RunnerCase):
         missing = {k: str(self.home / "not-installed") for k in overrides}
         self.assertTrue(all(v is None for v in self.config(env=missing)["binaries"].values()))
 
-    @POSIX_STUBS
     def test_bare_binary_overrides_only_search_path(self):
-        local = self.project / "only-in-project"
-        local.write_text('#!/bin/sh\necho invoked > "$HOME/probed"\necho 9.0.0\n', encoding="utf-8")
-        local.chmod(0o755)
+        local = write_stub(self.project / "only-in-project", self._probe_stub())
         env = {key: local.name for key in self.env if key.endswith("_BIN")}
         self.assertTrue(all(path is None for path in self.config(env=env)["binaries"].values()))
         self.assertFalse((self.home / "probed").exists())
         env = {key: "./" + local.name for key in env}
         self.assertEqual(set(self.config(env=env)["binaries"].values()), {str(local)})
-        local.chmod(0o644)
-        self.assertTrue(all(path is None for path in self.config(env=env)["binaries"].values()))
+        if os.name != "nt":
+            local.chmod(0o644)
+            self.assertTrue(all(path is None for path in self.config(env=env)["binaries"].values()))
         env = {key: Path(self.env[key]).name for key in env}
         self.assertEqual(set(self.config(env=env)["binaries"].values()), {self.env[key] for key in env})
 
-    @POSIX_STUBS
     def test_discovery_from_home_filters_target_project_but_keeps_local_bin(self):
         local_bin = self.home / ".local" / "bin"
         local_bin.mkdir(parents=True)
@@ -147,23 +141,31 @@ class RunnerConfigTests(RunnerCase):
         alias = self.home / "alias"
         alias.mkdir()
         target = self.home / "target"
-        target.symlink_to(self.project, target_is_directory=True)
+        if os.name == "nt":
+            target = self.project
+        else:
+            target.symlink_to(self.project, target_is_directory=True)
+        expected = {}
         for name in ("claude", "codex", "gemini-api"):
-            shutil.copy2(self.home / "bin" / name, local_bin / name)
+            key = "CCG_" + name.upper().replace("-", "_") + "_BIN"
+            executable = Path(self.env[key])
+            expected[name] = local_bin / executable.name
+            shutil.copy2(executable, expected[name])
+            if os.name == "nt":
+                shutil.copy2(executable.with_suffix(".py"), expected[name].with_suffix(".py"))
             for folder in (self.home, self.project, nested):
-                candidate = folder / name
-                candidate.write_text('#!/bin/sh\necho invoked > "$HOME/probed"\necho 9.9.9\n', encoding="utf-8")
-                candidate.chmod(0o755)
-            (alias / name).symlink_to(nested / name)
+                write_stub(folder / name, self._probe_stub())
+            if os.name != "nt":
+                (alias / name).symlink_to(nested / name)
         env = {"CCG_CLAUDE_BIN": "", "CCG_CODEX_BIN": "codex", "CCG_GEMINI_API_BIN": "",
                "PATH": os.pathsep.join(["", ".", str(self.home), str(target), str(nested),
-                                        str(alias), str(local_bin), os.defpath])}
+                                        str(alias), str(local_bin), self.env["PATH"]])}
         report = self.data("doctor", "--workdir", target, cwd=self.home, env=env)
-        self.assertEqual(report["claude_cli"]["bin"], str(local_bin / "claude"))
-        self.assertEqual(report["codex_bin"], str(local_bin / "codex"))
-        self.assertEqual(report["gemini_api_cli"]["bin"], str(local_bin / "gemini-api"))
+        self.assertEqual(report["claude_cli"]["bin"], str(expected["claude"]))
+        self.assertEqual(report["codex_bin"], str(expected["codex"]))
+        self.assertEqual(report["gemini_api_cli"]["bin"], str(expected["gemini-api"]))
         self.assertFalse((self.home / "probed").exists())
-        env["PATH"] = os.pathsep.join([str(self.home), str(local_bin), os.defpath])
+        env["PATH"] = os.pathsep.join([str(self.home), str(local_bin), self.env["PATH"]])
         binaries = self.config(cwd=self.home, env=env)["binaries"]
         self.assertEqual({Path(binary).parent for binary in binaries.values()}, {local_bin})
         self.assertFalse((self.home / "probed").exists())
@@ -185,20 +187,18 @@ class RunnerConfigTests(RunnerCase):
                "PATH": os.pathsep.join([*paths, self.env["PATH"]]), "PATHEXT": ".EXE;.CMD"}
         for tool in ("claude", "codex", "gemini-api"):
             filename = tool + (".CMD" if os.name == "nt" else "")
-            if os.name == "nt":
-                (safe / filename).write_text("@echo 1.2.3\n", encoding="utf-8")
-                script = '@echo invoked > "%USERPROFILE%\\probed"\n@echo 9.9.9\n'
-            else:
+            if os.name != "nt":
                 (indirect / filename).symlink_to(self.project / filename)
-                script = '#!/bin/sh\necho invoked > "$HOME/probed"\necho 9.9.9\n'
             for directory in (self.project, nested):
-                candidate = directory / filename
-                candidate.write_text(script, encoding="utf-8")
-                candidate.chmod(0o755)
+                write_stub(directory / filename, self._probe_stub())
         binaries = self.config(env=env)["binaries"]
         self.assertFalse((self.home / "probed").exists())
         for name, binary in binaries.items():
             self.assertEqual(Path(binary).parent, safe, name)
+
+    @staticmethod
+    def _probe_stub():
+        return "from pathlib import Path\n(Path.home() / 'probed').touch()\nprint('9.9.9')\n"
 
     def test_codex_model_only_uses_top_level_config(self):
         codex_home = self.home / ".codex"
@@ -243,7 +243,6 @@ class RunnerConfigTests(RunnerCase):
         self.assertEqual(routing["frontend_and_context"]["fallback"], model)
         self.assertEqual(routing["topology"]["frontend_and_context"], ["carbon", "helium"])
 
-    @POSIX_STUBS
     def test_model_overrides_and_cli_priority(self):
         self.account()
         models = {key: "test-" + key for key in self.config()["models"]}
@@ -268,7 +267,6 @@ class RunnerConfigTests(RunnerCase):
         self.data("codex-review", "--mode", "prompt-only", "--model", "flag-model", env=env)
         self.assertIn("flag-model", self.child_args("codex"))
 
-    @POSIX_STUBS
     def test_gemini_env_file_and_models(self):
         path = self.home / "gemini.env"
         placeholder = "example-value"
@@ -284,7 +282,6 @@ class RunnerConfigTests(RunnerCase):
         self.assertEqual(self.data("gemini-exec", "--task-id", "g", "--prompt", "test", env=env)["model"], "execute")
         self.assertEqual(self.data("gemini-review", env=env)["model"], "review")
 
-    @POSIX_STUBS
     def test_claude_write_permissions(self):
         args = ("claude-exec", "--task-id", "perm", "--prompt", "test")
         self.data(*args)
@@ -297,7 +294,6 @@ class RunnerConfigTests(RunnerCase):
             child = self.child_args("claude")
             self.assertEqual(child[child.index("--permission-mode") + 1], mode)
 
-    @POSIX_STUBS
     def test_email_masking_and_opt_in(self):
         self.account()
         self.data("init", "--goal", "test")
@@ -312,7 +308,6 @@ class RunnerConfigTests(RunnerCase):
             self.assertIn("user@example.com", self.cli(cmd, env=env))
         self.assertNotIn("user@example.com", self.cli("status"))
 
-    @POSIX_STUBS
     def test_account_guard_off_and_personal(self):
         env = {"CCG_CODEX_ACCOUNT_GUARD": "personal"}
         self.assertEqual(self.config(env=env)["guards"]["codex_account"], "personal")
@@ -325,7 +320,7 @@ class RunnerConfigTests(RunnerCase):
         self.assertFalse(self.data("doctor", env=env)["codex_account"]["ok"])
         self.assertEqual(self.data("route", env=env)["backend_and_review"]["engine"], "swarm-neon")
         denied = self.data("codex-exec", "--task-id", "guard", "--prompt", "test", env=env, code=42)
-        self.assertIn("codex_personal_account_guard", denied["reason"])
+        self.assertIn("codex_personal_account_guard", denied["diagnostic"])
 
     def test_guard_off_still_requires_codex_login(self):
         self.data("init", "--goal", "login", "--harness", "claude-code")
@@ -341,14 +336,13 @@ class RunnerConfigTests(RunnerCase):
                 for cmd in (("codex-exec", "--task-id", "job", "--prompt", "example"),
                             ("codex-review", "--mode", "prompt-only")):
                     result = self.data(*cmd, env=env, code=42)
-                    self.assertEqual(result["reason"], "codex_not_logged_in")
+                    self.assertEqual(result["reason"], "policy_blocked")
                     self.assertEqual(result["fallback_engine"], "host")
                     self.assertFalse(result["quota_exhausted"])
         self.assertFalse((self.home / "codex.args").exists())
         self.assertFalse((self.home / "codex.version").exists())
         self.assertFalse(self.data("status")["codex_quota"]["exhausted"])
 
-    @POSIX_STUBS
     def test_guard_off_accepts_api_keys_and_organization_plans(self):
         env = {"CCG_CODEX_ACCOUNT_GUARD": "off"}
         for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
@@ -362,7 +356,6 @@ class RunnerConfigTests(RunnerCase):
                 self.assertEqual(self.data("route", env=env)["backend_and_review"]["engine"], "codex-cli")
                 self.data("codex-review", "--mode", "prompt-only", env=env)
 
-    @POSIX_STUBS
     def test_email_allowlist_and_policy_overrides(self):
         directory = self.account(codex_home=self.home / "custom")
         env = {"CODEX_HOME": str(directory), "CCG_CODEX_ACCOUNT_GUARD": "personal"}
@@ -381,7 +374,6 @@ class RunnerConfigTests(RunnerCase):
         self.assertEqual(self.config(env=env)["paths"]["codex_policy_file"], str(override))
         self.assertTrue(self.data("doctor", env=env)["codex_account"]["ok"])
 
-    @POSIX_STUBS
     def test_personal_guard_fails_closed_on_policy_file_errors(self):
         directory = self.account()
         self.data("init", "--goal", "policy")
@@ -403,7 +395,7 @@ class RunnerConfigTests(RunnerCase):
         for cmd in (("codex-exec", "--task-id", "test", "--prompt", "test"),
                     ("codex-review", "--mode", "prompt-only")):
             bundle = self.data(*cmd, env=env, code=42)
-            self.assertIn("codex_policy_file_error", bundle["reason"])
+            self.assertIn("codex_policy_file_error", bundle["diagnostic"])
             self.assertFalse(bundle["quota_exhausted"])
         self.assertFalse((self.home / "codex.args").exists())
         self.assertEqual(self.data("status")["codex_quota"], {"exhausted": False})
@@ -427,7 +419,10 @@ class RunnerConfigTests(RunnerCase):
         self.assertTrue(self.data("route", "--isolate-claude")["claude_cli_isolated"])
 
     def test_isolation_allows_local_rsync_but_blocks_remote_targets(self):
-        env = {"CCG_CLAUDE_ISOLATION_GUARD": "on"}
+        spec = importlib.util.spec_from_file_location("ccg_runner", RUNNER)
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        detect = runner._detect_cn_restricted_context
         for local_cmd in (
             'rsync -a --exclude=.ccg --exclude=__pycache__ "$STAGE/" "$SRC/"',
             "rsync -avz ./dist/ /tmp/backup/",
@@ -464,9 +459,9 @@ class RunnerConfigTests(RunnerCase):
             "ssh " + ("$REGION-" * 30) + "@@@",
         ):
             with self.subTest(local_cmd=local_cmd[:60]):
-                route = self.data("route", "--goal", local_cmd, env=env)
-                self.assertFalse(route["claude_cli_isolated"])
-                self.assertEqual(route["cn_policy_triggers"], [])
+                triggers = detect(local_cmd)
+                self.assertFalse(bool(triggers))
+                self.assertEqual(triggers, [])
         for remote_cmd in (
             "ssh deploy@example.com",
             "See issue #123: ssh deploy@prod",
@@ -618,9 +613,9 @@ class RunnerConfigTests(RunnerCase):
             "rsync -avz rsync://mirror.example.org/pub/ ./pub/",
         ):
             with self.subTest(remote_cmd=remote_cmd):
-                route = self.data("route", "--goal", remote_cmd, env=env)
-                self.assertTrue(route["claude_cli_isolated"])
-                self.assertTrue(route["cn_policy_triggers"])
+                triggers = detect(remote_cmd)
+                self.assertTrue(bool(triggers))
+                self.assertTrue(triggers)
         # Remote URL / userinfo credentials must be stripped from triggers
         cred = "tok" + "12345"
         for cred_cmd, expected_trigger in (
@@ -656,9 +651,21 @@ class RunnerConfigTests(RunnerCase):
             (f"ssh deploy:{cred}@prod uptime", "ssh prod"),
         ):
             with self.subTest(cred_cmd=cred_cmd):
-                route = self.data("route", "--goal", cred_cmd, env=env)
-                self.assertTrue(route["claude_cli_isolated"])
-                self.assertIn(expected_trigger, route["cn_policy_triggers"])
+                triggers = detect(cred_cmd)
+                self.assertTrue(bool(triggers))
+                self.assertIn(expected_trigger, triggers)
+                self.assertNotIn(cred, str(triggers))
+        for command, trigger in (
+            ("rsync ./src ./dst", None),
+            (r"scp .\file C:\tmp\file", None),
+            ("ssh deploy@prod", "ssh deploy@prod"),
+            ("scp file prod:/tmp/", "scp prod"),
+            (f"rsync rsync://user:{cred}@mirror/internal/ ./dst", "rsync rsync://mirror"),
+        ):
+            with self.subTest(cli=command):
+                route = self.data("route", "--goal", command, "--claude-policy", "on")
+                self.assertEqual(route["claude_cli_isolated"], trigger is not None)
+                self.assertEqual(route["cn_policy_triggers"], [trigger] if trigger else [])
                 self.assertNotIn(cred, str(route["cn_policy_triggers"]))
         # Isolated Antigravity route skips ALL Claude engines (goes to carbon, never swarm-opus)
         swarm = json.dumps({"quotas": {"claude-opus-5-5-high": {"quota_remaining": "100%"}}})
@@ -688,14 +695,12 @@ class RunnerConfigTests(RunnerCase):
         self.assertTrue(blocked["claude_isolation_blocked"])
         self.assertTrue(Path(blocked["handoff_prompt_file"]).is_file())
 
-    @POSIX_STUBS
     def test_sanitized_consult_scans_only_when_enabled(self):
         args = ("claude-exec", "--task-id", "consult", "--prompt", "ssh user@example.com",
                 "--sanitized-consult", "--sandbox", "read-only")
         self.assertEqual(self.data(*args)["exit_code"], 0)
         self.assertEqual(self.data(*args, env={"CCG_CLAUDE_ISOLATION_GUARD": "on"}, code=44)["exit_code"], 44)
 
-    @POSIX_STUBS
     def test_claude_guard_checks_injected_decisions_before_execution(self):
         self.data("decide", "--answer-json", '{"deploy":"10.1.2.3"}')
         env = {"CCG_CLAUDE_ISOLATION_GUARD": "on"}
@@ -706,7 +711,6 @@ class RunnerConfigTests(RunnerCase):
                 self.assertIn("ip:10.1.2.3", blocked["triggers"])
                 self.assertFalse((self.home / "claude.stdin").exists())
 
-    @POSIX_STUBS
     def test_cooldowns_can_be_overridden_independently(self):
         self.account()
         self.data("init", "--goal", "cooldowns")

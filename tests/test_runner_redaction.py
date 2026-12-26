@@ -8,12 +8,11 @@ import os
 from pathlib import Path
 import re
 import stat
-import sys
 
 if __package__:
-    from ._helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from ._helpers import RUNNER, RunnerCase
 else:
-    from _helpers import POSIX_STUBS, RUNNER, RunnerCase
+    from _helpers import RUNNER, RunnerCase
 
 
 class RedactionTests(RunnerCase):
@@ -74,7 +73,6 @@ class RedactionTests(RunnerCase):
         self.data(*self.args, "--prompt", "中文", "--isolate-claude", code=44)
         self.assertFalse(self.stdin.exists())
 
-    @POSIX_STUBS
     def test_off_does_not_need_english_on_still_blocks(self):
         self.file("decisions.md", "原文 10.2.3.4")
         self.env.pop("CCG_CLAUDE_ISOLATION_GUARD")
@@ -85,13 +83,9 @@ class RedactionTests(RunnerCase):
         self.assertFalse(self.folder.exists())
         self.data(*self.args, "--prompt", "safe", "--claude-policy", "on", code=44)
 
-    @POSIX_STUBS
     def test_readonly_prompt_env_local_response_and_report(self):
-        binary = self.home / "bin" / "claude"
-        binary.write_text(
-            '#!/bin/sh\nexec "' + sys.executable + '" "$HOME/echo.py" "$@"\n', encoding="utf-8",
-        )
-        (self.home / "echo.py").write_text(
+        self.stub(
+            "claude",
             "import json, os, sys\n"
             "from pathlib import Path\n"
             "home = Path.home()\n"
@@ -103,7 +97,6 @@ class RedactionTests(RunnerCase):
             "    data = sys.stdin.read()\n"
             "    (home / 'claude.stdin').write_text(data, encoding='utf-8')\n"
             "    print(json.dumps(dict(type='result', session_id='session', result=data.split('\\n---')[0])))\n",
-            encoding="utf-8",
         )
         key = "sk-" + "a" * 32
         values = ["8.8.4.4", "10.12.3.10", "10.12.3.101", "2001:4860::42", "fd12::10",
@@ -147,7 +140,6 @@ class RedactionTests(RunnerCase):
         self.commit([dict(e, english_text=e["redacted_text"]) for e in entries])
         self.assert_blocked(*self.args, "--prompt", "review", action="USE_READ_ONLY_OR_DISABLE_REDACTION")
 
-    @POSIX_STUBS
     def test_no_replacements_allowed_to_write(self):
         prompt = ("Check 127.0.0.1 ::1 0.0.0.0 :: 255.255.255.0 169.254.169.254 192.0.2.3 2001:db8::1 "
                   "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 10.254.0.0/16 "
@@ -201,7 +193,6 @@ class RedactionTests(RunnerCase):
         self.assertEqual(len(self.prepare()), 2)
         self.commit(good, code=45)
 
-    @POSIX_STUBS
     def test_english_resume_and_codex_originals(self):
         self.file("goal.md", "目标")
         self.file("decisions.md", "决定")
@@ -296,9 +287,10 @@ class RedactionTests(RunnerCase):
                     self.assertNotIn(value, text)
                 self.commit([dict(entry, english_text=text)])
 
-    @POSIX_STUBS
     def test_derived_files_do_not_retire_active_aliases_but_answers_do(self):
         self.data("init", "--goal", "国内ip 8.8.4.4")
+        goal, = self.prepare()
+        self.commit([dict(goal, english_text="Review the destination at 198.51.100.101.")])
         first = self.data(*self.ro, "--prompt", "Review 8.8.4.4")
         generation = first["redaction"]["generation"]
         for name in ("plan.md", "tasks/test.md", "reviews/latest.md", "sample.en.md"):
@@ -309,6 +301,8 @@ class RedactionTests(RunnerCase):
         blocked = self.data(*args, code=45)
         self.assertEqual(blocked["reason"], "vault_generation_changed")
         self.assertNotIn("fallback_prompt_file", blocked)
+        goal, = self.prepare()
+        self.commit([dict(goal, english_text="Review the destination at 198.51.100.102.")])
         result = self.data(*self.ro, "--prompt", "Review 8.8.4.4")
         self.assertGreater(result["redaction"]["generation"], generation)
         self.assertIn("198.51.100.102", self.stdin.read_text(encoding="utf-8"))
@@ -324,7 +318,6 @@ class RedactionTests(RunnerCase):
         self.assertEqual(result["reason"], "standin_pool_exhausted")
         self.assertNotIn("fallback_prompt_file", result)
 
-    @POSIX_STUBS
     def test_env_whitelist_preserves_home_path_and_strips_custom_secrets(self):
         secret = "sk-" + "b" * 24
         self.env.update(
@@ -455,7 +448,6 @@ class RedactionTests(RunnerCase):
         self.assertTrue(text.endswith("."))
         self.commit([dict(entry, english_text=text)])
 
-    @POSIX_STUBS
     def test_write_guard_active_standins_and_inline_prompt_no_self_collision(self):
         first = self.data(*self.ro, "--prompt", "Inspect 8.8.4.4 and ssh app.example.org")
         gen = first["redaction"]["generation"]
@@ -497,13 +489,34 @@ class RedactionTests(RunnerCase):
         prepared = self.data("english", "prepare", "--workdir", self.project, "--json")
         self.assertEqual(prepared["entries"], [])
         self.assertIn(str(self.ccg / "decisions.en.md"), prepared["written"])
-        self.assertEqual(prepared.get("pruned"), ["decisions:2"])
+        self.assertEqual(prepared.get("pruned"), [entries[1]["id"]])
         content = (self.ccg / "decisions.en.md").read_text(encoding="utf-8")
-        self.assertIn("decisions:1", content)
-        self.assertNotIn("decisions:2", content)
-        if os.name != "nt":
-            result = self.data(*self.ro, "--prompt", "review")
-            self.assertEqual(result["exit_code"], 0)
+        self.assertIn(entries[0]["id"], content)
+        self.assertNotIn(entries[1]["id"], content)
+        result = self.data(*self.ro, "--prompt", "review")
+        self.assertEqual(result["exit_code"], 0)
+
+    def test_legacy_decision_translations_migrate_by_source_hash_after_reorder(self):
+        decisions = self.file("decisions.md", "## First\n确定起点\n## Second\n确定终点")
+        entries = self.prepare()
+        legacy = [
+            {**entry, "id": f"decisions:{index}", "english_text": text}
+            for index, (entry, text) in enumerate(zip(entries, ("Set the start.", "Set the end.")), 1)
+        ]
+        # Start from an existing positional-ID file, then change the source order.
+        self.file("decisions.en.md", "\n".join(
+            f"<!-- ccg-en: {json.dumps({'id': item['id'], 'source_hash': item['source_hash']})} -->"
+            f"\n{item['english_text']}\n" for item in legacy
+        ))
+        decisions.write_text("## Second\n确定终点\n## First\n确定起点", encoding="utf-8")
+        self.assertEqual(self.prepare(), [])
+        migrated = (self.ccg / "decisions.en.md").read_text(encoding="utf-8")
+        for item in entries:
+            self.assertIn(item["id"], migrated)
+        self.assertNotIn("decisions:1", migrated)
+        self.assertLess(migrated.index("Set the end."), migrated.index("Set the start."))
+        self.commit(legacy)
+        self.assertEqual(self.prepare(), [])
 
     def test_reserve_files_treats_add_dir_ccg_as_unprepared(self):
         ref = self.root / "ref"
@@ -526,7 +539,7 @@ class RedactionTests(RunnerCase):
             encoding="utf-8",
         )
         pending = self.prepare()
-        self.assertEqual([e["id"] for e in pending], ["decisions:1"])
+        self.assertEqual([e["id"] for e in pending], [entries[0]["id"]])
 
     def test_redact_fallback_preserves_notes_and_redacts_header(self):
         repo = self.home / "repo"

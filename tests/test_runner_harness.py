@@ -2,9 +2,9 @@ import json
 from pathlib import Path
 
 if __package__:
-    from ._helpers import POSIX_STUBS, RunnerCase
+    from ._helpers import RunnerCase
 else:
-    from _helpers import POSIX_STUBS, RunnerCase
+    from _helpers import RunnerCase
 
 
 class HarnessTests(RunnerCase):
@@ -38,7 +38,6 @@ class HarnessTests(RunnerCase):
             cfg = self.config(env=env)
             self.assertEqual((cfg["harness"], cfg["harness_reason"]), ("antigravity", "default"))
 
-    @POSIX_STUBS
     def test_route_and_doctor_for_each_host(self):
         self.account()
         for harness, lead, backend, frontend in (
@@ -65,7 +64,6 @@ class HarnessTests(RunnerCase):
                     self.assertEqual(route["backend_and_review"]["review_engine"], "claude-cli")
                     self.assertEqual(route["topology"]["review"], ["claude-cli", "gemini-api", "host"])
 
-    @POSIX_STUBS
     def test_network_disabled_codex_routes_to_host_without_probing_claude(self):
         env = {"GEMINI_API_KEY": "example"}
         reason = "codex_sandbox_network_disabled"
@@ -126,7 +124,6 @@ class HarnessTests(RunnerCase):
                     self.assertNotIn("gemini-4-", json.dumps(route[role]))
                     self.assertNotIn("gemini-helium-", json.dumps(route[role]))
 
-    @POSIX_STUBS
     def test_external_cli_unavailable_and_gemini_readiness(self):
         self.account()
         missing = str(self.home / "missing")
@@ -147,7 +144,6 @@ class HarnessTests(RunnerCase):
         env["CCG_GEMINI_API_BIN"] = missing
         self.assertEqual(self.data("route", "--harness", "codex", env=env)["frontend_and_context"]["engine"], "host")
 
-    @POSIX_STUBS
     def test_gemini_opt_out_applies_to_route_and_all_fallbacks(self):
         self.git("init", "-q")
         self.data("init", "--goal", "offline", "--harness", "claude-code")
@@ -155,7 +151,7 @@ class HarnessTests(RunnerCase):
         missing = str(self.home / "missing")
         env = {"CCG_CODEX_BIN": missing, "CCG_CLAUDE_BIN": missing, "GEMINI_API_KEY": "example"}
         task = ("--task-id", "job", "--prompt", "test")
-        for setting, engine in ((None, "host"), ("auto", "host"), ("on", "gemini-api"), ("off", "host")):
+        for setting, engine in ((None, "host"), ("auto", "host"), ("on", "host"), ("off", "host")):
             with self.subTest(setting=setting):
                 if setting:
                     env["CCG_ALLOW_EXTERNAL_GEMINI"] = setting
@@ -171,7 +167,6 @@ class HarnessTests(RunnerCase):
         self.assertFalse(self.data("status")["external_gemini_allowed"])
         self.assertNotIn("gemini-api", self.cli("resume"))
 
-    @POSIX_STUBS
     def test_review_only_routes_and_fallbacks_keep_coding_local(self):
         self.git("init", "-q")
         self.data("init", "--goal", "review", "--harness", "claude-code")
@@ -197,13 +192,16 @@ class HarnessTests(RunnerCase):
             bundle = self.data(*args, "--simulate-quota-error", env=env, code=42)
             self.assertEqual(bundle["fallback_engine"], expected)
 
-    @POSIX_STUBS
     def test_gemini_harness_flags_and_policy_environment_precedence(self):
         self.git("init", "-q")
         self.data("init", "--goal", "scope", "--harness", "claude-code")
-        self.data("decide", "--external-gemini", "off")
         task = ("gemini-exec", "--task-id", "job", "--prompt", "draft", "--harness", "antigravity")
         review = ("gemini-review", "--harness", "codex")
+        self.data("decide", "--external-gemini", "off")
+        for cmd in (task, review):
+            blocked = self.data(*cmd, env={"GEMINI_API_KEY": "example", "CCG_ALLOW_EXTERNAL_GEMINI": "all"}, code=1)
+            self.assertEqual(blocked["error"], "external_gemini_not_authorized")
+        self.data("decide", "--external-gemini", "all")
         env = {"GEMINI_API_KEY": "example"}
         for override in ("review", "review_only"):
             with self.subTest(override=override):
@@ -214,13 +212,13 @@ class HarnessTests(RunnerCase):
         env["CCG_ALLOW_EXTERNAL_GEMINI"] = "all"
         result = self.data(*task, env=env)
         self.assertEqual((result["harness"], result["harness_reason"]), ("antigravity", "flag"))
-        self.assertEqual(self.data("status")["external_gemini_policy"], "off")
+        self.assertEqual(self.data("status")["external_gemini_policy"], "all")
 
-    @POSIX_STUBS
     def test_missing_codex_exec_and_review_return_fallback_bundles(self):
         self.account()
         self.git("init", "-q")
         self.data("init", "--goal", "missing binary")
+        self.data("decide", "--external-gemini", "all")
         env = {"CCG_CODEX_BIN": str(self.home / "missing"), "GEMINI_API_KEY": "example"}
         for harness, allowed, engine in (("antigravity", "off", "swarm-neon"), ("claude-code", "off", "host"),
                                          ("claude-code", "on", "gemini-api"), ("codex", "on", "gemini-api")):
@@ -230,7 +228,7 @@ class HarnessTests(RunnerCase):
                     env["CCG_ALLOW_EXTERNAL_GEMINI"] = allowed
                     bundle = self.data(*args, "--harness", harness, env=env, code=42)
                     self.assertEqual(bundle["exit_code"], 42)
-                    self.assertIn("codex_unavailable", bundle["reason"])
+                    self.assertEqual(bundle["reason"], "binary_missing")
                     self.assertFalse(bundle["quota_exhausted"])
                     self.assertEqual(bundle["fallback_engine"], engine)
                     self.assertTrue(Path(bundle["fallback_prompt_file"]).is_file())
@@ -238,26 +236,24 @@ class HarnessTests(RunnerCase):
         self.assertEqual(self.data("status")["codex_quota"], {"exhausted": False})
         self.assertEqual(self.data("codex-exec", "--task-id", "retry", "--prompt", "test")["exit_code"], 0)
 
-    @POSIX_STUBS
     def test_unusable_codex_version_probe_returns_exit_42(self):
         self.account()
         self.data("init", "--goal", "broken probe")
-        Path(self.env["CCG_CODEX_BIN"]).write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        self.stub("codex", "raise SystemExit(1)\n")
         for args in (("codex-exec", "--task-id", "broken", "--prompt", "test"),
                      ("codex-review", "--mode", "prompt-only")):
             bundle = self.data(*args, "--harness", "claude-code", code=42)
-            self.assertIn("codex_unavailable", bundle["reason"])
+            self.assertEqual(bundle["reason"], "binary_missing")
             self.assertFalse(bundle["quota_exhausted"])
             self.assertEqual(bundle["fallback_engine"], "host")
         self.assertEqual(self.data("status")["codex_quota"], {"exhausted": False})
 
-    @POSIX_STUBS
     def test_codex_rate_limit_starts_cooldown_without_extending_it_on_retries(self):
         self.account()
         self.data("init", "--goal", "rate limit")
-        stub = Path(self.env["CCG_CODEX_BIN"])
-        stub.write_text('#!/bin/sh\nif test "$1" = --version; then echo 1.2.3; exit 0; fi\n'
-                        'echo "429 Too Many Requests" >&2\nexit 1\n', encoding="utf-8")
+        self.stub("codex", "if sys.argv[1:] == ['--version']:\n"
+                  "    print('1.2.3')\n    raise SystemExit(0)\n"
+                  "print('429 Too Many Requests', file=sys.stderr)\nraise SystemExit(1)\n")
         for cmd in (("codex-exec", "--task-id", "limited", "--prompt", "test"),
                     ("codex-review", "--mode", "prompt-only")):
             with self.subTest(cmd=cmd):
@@ -271,11 +267,12 @@ class HarnessTests(RunnerCase):
                 self.assertIn("cooldown_active", retry["reason"])
                 self.assertEqual(self.data("status")["codex_quota"], quota)
 
-    @POSIX_STUBS
     def test_codex_review_fallback_preserves_scope(self):
         self.git("init", "-q")
+        self.git("symbolic-ref", "HEAD", "refs/heads/main")
+        self.git("-c", "user.name=Test", "-c", "user.email=user@example.com", "commit", "--allow-empty", "-qm", "fixture")
         env = {"GEMINI_API_KEY": "example"}
-        for mode, target, engine in (("commit", "abcdef0", "host"), ("prompt-only", None, "host"),
+        for mode, target, engine in (("commit", "HEAD", "host"), ("prompt-only", None, "host"),
                                      ("base", "main", "gemini-api"), ("uncommitted", None, "gemini-api")):
             with self.subTest(mode=mode):
                 flags = ("--target", target) if target else ()
@@ -314,12 +311,12 @@ class HarnessTests(RunnerCase):
                     if (cmd, harness) in (("claude-exec", "claude-code"), ("codex-exec", "codex")):
                         self.assertIn("recursive_host_invocation", bundle["warnings"])
 
-    @POSIX_STUBS
     def test_gemini_quota_fallback_and_state(self):
         env = {"CCG_SIMULATE_CODEX_QUOTA": "1", "GEMINI_API_KEY": "example",
                "CCG_GEMINI_API_MODEL": "api", "CCG_GEMINI_API_REVIEW_MODEL": "review"}
         self.git("init", "-q")
         self.data("init", "--goal", "fallback", "--harness", "claude-code")
+        self.data("decide", "--external-gemini", "all")
         for cmd, args, model in (("codex-exec", ("--task-id", "test", "--prompt", "test"), "api"),
                                  ("codex-review", ("--mode", "uncommitted"), "review")):
             data = self.data(cmd, *args, env=env, code=42)
@@ -329,7 +326,6 @@ class HarnessTests(RunnerCase):
             self.assertEqual(self.data("status")["codex_quota"]["fallback_model"], model)
             self.assertIn(model, Path(data["fallback_prompt_file"]).read_text(encoding="utf-8"))
 
-    @POSIX_STUBS
     def test_gemini_coding_fallback_requests_only_a_text_draft(self):
         bundle = self.data("codex-exec", "--harness", "claude-code", "--task-id", "job",
                            "--prompt", "add validation", "--simulate-quota-error",
@@ -343,11 +339,11 @@ class HarnessTests(RunnerCase):
         for forbidden in ("Execute the exact engineering task", "Save a concise", "workspace-write"):
             self.assertNotIn(forbidden, brief)
 
-    @POSIX_STUBS
     def test_codex_host_uses_host_for_planning_and_gemini_for_read_only_review(self):
         env = {"CCG_SIMULATE_CLAUDE_QUOTA": "1", "GEMINI_API_KEY": "example",
                "CCG_GEMINI_API_REVIEW_MODEL": "review"}
         self.data("init", "--goal", "test", "--harness", "codex")
+        self.data("decide", "--external-gemini", "review_only")
         args = ("claude-exec", "--task-id", "test", "--prompt", "test")
         plan = self.data(*args, code=42, env=env)
         self.assertEqual(plan["fallback_engine"], "host")
@@ -356,7 +352,6 @@ class HarnessTests(RunnerCase):
         self.assertEqual((bundle["fallback_engine"], bundle["fallback_model"]), ("gemini-api", "review"))
         self.assertEqual(self.data("status")["lead_model"], "host")
 
-    @POSIX_STUBS
     def test_child_markers_and_recursive_warnings(self):
         self.account()
         task = ("--task-id", "job", "--prompt", "offline")

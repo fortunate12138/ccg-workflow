@@ -30,13 +30,14 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from uuid import uuid4
 
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 
 def _version() -> str:
@@ -163,7 +164,9 @@ CODEX_PERSONAL_POLICY_FILE = Path(
 
 VALID_PHASES = ("1_analyze", "2_plan", "3_execute", "4_review", "5_done")
 VALID_STATUSES = ("in_progress", "waiting_user", "completed")
-VALID_SUBTASK_STATUSES = ("pending", "in_progress", "done", "failed", "blocked")
+VALID_SUBTASK_STATUSES = (
+    "pending", "running", "in_progress", "done", "failed", "blocked", "incomplete", "partial", "fallback_pending",
+)
 
 DECISION_BLOCK_RE = re.compile(r"<CCG_DECISION>\s*(.*?)\s*</CCG_DECISION>", re.DOTALL)
 BTW_BLOCK_RE = re.compile(r"<CCG_BTW>\s*(.*?)\s*</CCG_BTW>", re.DOTALL)
@@ -1497,14 +1500,12 @@ def _check_claude_isolation_policy(
     if force_isolate or policy == "isolate":
         triggers.append("flag:--isolate-claude")
 
-    state_path, state = _try_load_state(workdir)
-    locked = state and (state.get("claude_cli_isolated") or state.get("cn_gemini_only"))
-    if policy == "redact" and state and (locked or state.get("cn_policy_triggers")):
-        state.update(claude_cli_isolated=False, cn_policy_triggers=[])
-        state.pop("cn_gemini_only", None)
-        atomic_write_json(state_path, state)
-        locked = False
-    if (policy or CLAUDE_ISOLATION_GUARD) != "on":
+    _, state = _try_load_state(workdir)
+    effective_policy = policy or CLAUDE_ISOLATION_GUARD
+    locked = policy != "redact" and state and (
+        state.get("claude_cli_isolated") or state.get("cn_gemini_only")
+    )
+    if effective_policy != "on":
         if locked:
             triggers.append("workflow_state:claude_cli_isolated")
         return bool(triggers), triggers
@@ -1551,6 +1552,7 @@ def _emit_claude_isolation_block(
     triggers: list[str],
     info: dict,
     recommended_model: str = DEFAULT_CARBON_MODEL,
+    snapshot: dict | None = None,
 ) -> int:
     """Block Claude Code CLI and hand the brief to an available handler."""
     antigravity = info["harness"] == "antigravity"
@@ -1581,8 +1583,7 @@ def _emit_claude_isolation_block(
     )
     handoff_path.write_text(handoff_md, encoding="utf-8")
 
-    state_path, state = _try_load_state(workdir)
-    if state is not None:
+    def record(state):
         ts = now_iso()
         state["claude_cli_isolated"] = True
         state["cn_policy_triggers"] = triggers
@@ -1591,12 +1592,11 @@ def _emit_claude_isolation_block(
         state.setdefault("notes", []).append(
             f"[{ts}] [Claude Isolation Guard] Blocked `claude-cli` ({task_id}); use {handler} for CN/IP/SSH ops. Triggers: {', '.join(triggers[:5])}"
         )
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-
+    saved = _update_workflow(workdir, snapshot, record)
     out = {
         **info,
-        "exit_code": EXIT_CN_POLICY_GEMINI_ONLY,
+        **_state_result(saved),
+        "reason": "policy_blocked",
         "claude_isolation_blocked": True,
         "blocked_engine": "claude-cli",
         "codex_cli_allowed": True,
@@ -1605,8 +1605,7 @@ def _emit_claude_isolation_block(
         "handoff_prompt_file": str(handoff_path),
         "action": "HANDLE_CN_OR_IP_WITH_GEMINI_AND_SANITIZE_BEFORE_CLAUDE" if antigravity else "FALLBACK_TO_HOST",
     }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return EXIT_CN_POLICY_GEMINI_ONLY
+    return _emit(_result(EXIT_CN_POLICY_GEMINI_ONLY, **out), EXIT_CN_POLICY_GEMINI_ONLY)
 
 QUOTA_ERROR_PATTERNS = (
     r"\busage_limit_reached\b",
@@ -1645,7 +1644,12 @@ def now_slug() -> str:
 
 def sanitize_id(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
-    return cleaned.strip("._-") or "task"
+    cleaned = cleaned.strip("._-") or "task"
+    if re.fullmatch(r"(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])", cleaned.partition(".")[0]):
+        cleaned = "_" + cleaned
+    if cleaned != name:
+        return f"{cleaned}-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:12]}"
+    return cleaned
 
 
 def resolve_workdir(workdir_arg: str | None) -> Path:
@@ -1662,8 +1666,9 @@ def get_git_dir(workdir: Path) -> Path | None:
     try:
         proc = subprocess.run(
             ["git", "-C", str(workdir), "rev-parse", "--git-dir"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=5,
             check=False,
         )
@@ -1769,7 +1774,7 @@ def _append_decisions_md(ccg_dir: Path, heading: str, body_lines: list[str]) -> 
             "All confirmed user decisions and mid-run BTW constraints are recorded here and shared across Antigravity, Claude CLI, and Codex CLI.\n\n",
             encoding="utf-8",
         )
-    ts = now_iso()
+    ts = dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="microseconds")
     section = [f"## [{ts}] {heading}"] + [line for line in body_lines if line is not None] + ["", ""]
     with dec_md.open("a", encoding="utf-8") as fh:
         fh.write("\n".join(section))
@@ -1800,86 +1805,12 @@ def _inject_ccg_protocol_and_decisions(
     return "\n\n---\n\n".join(parts) + "\n"
 
 
-def _handle_cli_btw_and_decision(
-    *,
-    workdir: Path,
-    ccg_dir: Path,
-    source: str,
-    task_id: str,
-    text: str,
-    report_path: Path,
-    info: dict,
-    session_id: str | None = None,
-    thread_id: str | None = None,
-) -> tuple[int | None, list[str]]:
-    """Log <CCG_BTW> notes and pause with exit code 43 if <CCG_DECISION> is present."""
-    decision_obj, btw_notes = _parse_ccg_decisions_and_btw(text)
-    if btw_notes:
-        _append_decisions_md(
-            ccg_dir,
-            f"BTW from `{source}` (`{task_id}`)",
-            [f"- {note}" for note in btw_notes],
-        )
-
-    if decision_obj is None:
-        return None, btw_notes
-
-    dec_id = f"{now_slug()}_{sanitize_id(task_id)}"
-    pending_path = ccg_dir / "decisions" / "pending.json"
-    resume_flag = f"--resume-session {session_id}" if session_id else (
-        f"--resume-session {thread_id}" if thread_id else ""
-    )
-    ask_via = "ask_question" if info["harness"] == "antigravity" else "chat"
-    payload = {
-        "id": dec_id,
-        "harness": info["harness"],
-        "created_at": now_iso(),
-        "workdir": str(workdir),
-        "source": source,
-        "task_id": task_id,
-        "session_id": session_id,
-        "thread_id": thread_id,
-        "report_path": str(report_path),
-        "summary": decision_obj["summary"],
-        "severity": decision_obj["severity"],
-        "questions": decision_obj["questions"],
-        "raw": decision_obj["raw"],
-        "btw_notes": btw_notes,
-        "resume_hint": (
-            f"Ask user via {ask_via}, record via `ccg_runner.py decide --workdir \"{workdir}\" --answer-json '...'`, "
-            f"then resume `{source}` {resume_flag}".strip()
-        ),
-    }
-    atomic_write_json(pending_path, payload)
-
-    state_path, state = _try_load_state(workdir)
-    if state is not None:
-        ts = now_iso()
-        state["status"] = "waiting_user"
-        state["pending_decision"] = str(pending_path)
-        state.setdefault("notes", []).append(
-            f"[{ts}] Waiting user decision from {source} ({task_id}): {decision_obj['summary']}"
-        )
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-
-    out = {
-        **info,
-        "exit_code": EXIT_NEEDS_USER_DECISION,
-        "needs_user_decision": True,
-        "action": "ASK_USER_VIA_GRILL_ME_AND_RESUME",
-        "source": source,
-        "task_id": task_id,
-        "session_id": session_id,
-        "thread_id": thread_id,
-        "report_path": str(report_path),
-        "decision_file": str(pending_path),
-        "decision": decision_obj,
-        "btw_notes": btw_notes,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return EXIT_NEEDS_USER_DECISION, btw_notes
-
+def _append_notes(ccg_dir: Path, heading: str, notes: list[str]) -> Path:
+    path = ccg_dir / "notes.md"
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(f"## [{now_iso()}] {heading}\n")
+        stream.write("\n".join(f"- {note}" for note in notes) + "\n\n")
+    return path
 
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically write JSON via temp file + os.replace to prevent corruption."""
@@ -1922,6 +1853,65 @@ def load_state(workdir: Path) -> tuple[Path, dict]:
     return state_path, json.loads(state_path.read_text(encoding="utf-8"))
 
 
+class RunnerError(Exception):
+    def __init__(self, code, reason, **details):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+        self.details = details
+
+
+class _NoStateWrite(Exception):
+    def __init__(self, result):
+        self.result = result
+
+
+def _update_workflow(workdir, snapshot, mutate, *, allow_missing=False):
+    from ccg_state import try_update_state
+
+    expected = (snapshot or {}).get("workflow_id")
+
+    def guarded(current):
+        # The shared API treats a missing ID as an unchecked update. Also guard
+        # legacy files and operations that started before a workflow existed.
+        if expected is None and (current.get("workflow_id") is not None
+                                 or bool(current) != (snapshot is not None)):
+            raise _NoStateWrite({"saved": False, "stale_workflow": True})
+        if snapshot is None and not allow_missing:
+            raise _NoStateWrite({"saved": False})
+        mutate(current)
+
+    try:
+        return try_update_state(workdir, guarded, expect_workflow_id=expected)
+    except _NoStateWrite as exc:
+        return exc.result
+
+
+def _state_result(saved):
+    return {
+        "state_saved": saved["saved"],
+        **{key: True for key in ("stale_workflow", "lock_timeout") if saved.get(key)},
+    }
+
+
+def _require_saved(saved):
+    if not saved["saved"]:
+        reason = "stale_workflow" if saved.get("stale_workflow") else "state_lock_timeout"
+        raise RunnerError(1, reason, **_state_result(saved))
+
+
+def _capabilities(workdir):
+    from ccg_roles import ENGINE_EFFORTS
+
+    _, state = _try_load_state(workdir)
+    return {
+        "codex": {"default_model": detect_default_codex_model(), "efforts": ENGINE_EFFORTS["codex-cli"]},
+        "claude": {"efforts": ENGINE_EFFORTS["claude-cli"], "sandbox_modes": ["direct", "mapped"]},
+        "external_gemini_policy": _external_gemini_policy(workdir),
+        "role_policy": (state or {}).get("role_policy", "optional"),
+    }
+
+
 def _gemini_policy_fields(policy: str) -> dict:
     return {"external_gemini_policy": policy, "external_gemini_allowed": policy != "off"}
 
@@ -1948,17 +1938,22 @@ def _saved_external_gemini_policy(workdir: Path) -> str | None:
     return "all" if state.get("external_gemini_allowed") is True else "off"
 
 
-def _external_gemini_policy(workdir: Path, *, default: str = "all") -> str:
-    """Show undecided workflows as auto in config while retaining the runtime default."""
+def _restrict_gemini_policy(recorded: str) -> str:
     value = _env_str("CCG_ALLOW_EXTERNAL_GEMINI").lower()
     if value in ("0", "false", "off", "no"):
         return "off"
-    if value in ("review", "review_only"):
+    if recorded == "off":
+        return "off"
+    if value in ("review", "review_only") or recorded == "review_only":
         return "review_only"
     if value in ("1", "true", "on", "yes", "all"):
         return "all"
-    return _saved_external_gemini_policy(workdir) or default
+    return recorded
 
+
+def _external_gemini_policy(workdir: Path, *, default: str = "all") -> str:
+    """Let the environment narrow the recorded policy."""
+    return _restrict_gemini_policy(_saved_external_gemini_policy(workdir) or default)
 
 def _external_gemini_allowed(workdir: Path, *, review: bool) -> bool:
     policy = _external_gemini_policy(workdir)
@@ -2097,7 +2092,7 @@ def _run_claude_probe(
         timeout *= scale
 
     def run() -> subprocess.CompletedProcess:
-        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+        return subprocess.run(cmd, env=env, capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=timeout, check=False)
 
     try:
         return run()
@@ -2135,7 +2130,7 @@ def _find_cli_binary(
             if name == "claude":
                 proc = _run_claude_probe(cmd, CLAUDE_VERSION_PROBE_TIMEOUT, env=probe_env)
             else:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+                proc = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=5, check=False)
         except (OSError, subprocess.SubprocessError):
             continue
         if proc.returncode != 0:
@@ -2220,9 +2215,10 @@ def _codex_auth_source() -> str | None:
 def _codex_login_status(codex_bin: str, env: dict[str, str]) -> tuple[bool, str]:
     proc = subprocess.run(
         [codex_bin, "login", "status"],
+        stdin=subprocess.DEVNULL,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         timeout=10,
         check=False,
     )
@@ -2489,9 +2485,10 @@ def find_gemini_api_binary(env: dict[str, str], workdir: Path | None = None) -> 
     path = _gemini_api_path(env, workdir)
     proc = subprocess.run(
         [path, "--version"],
+        stdin=subprocess.DEVNULL,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8", errors="replace",
         timeout=10,
         check=False,
     )
@@ -2511,7 +2508,7 @@ def _extract_gemini_api_text(payload: dict) -> str:
     return "".join(chunks).strip()
 
 
-def detect_default_codex_model() -> str:
+def _codex_model_default() -> tuple[str, str]:
     cfg = CODEX_HOME / "config.toml"
     try:
         text = cfg.read_text(encoding="utf-8", errors="ignore")
@@ -2522,8 +2519,13 @@ def detect_default_codex_model() -> str:
             break
         match = re.match(r"""^\s*model\s*=\s*(["'])(.+?)\1""", line)
         if match:
-            return match.group(2)
-    return _env_str("CCG_CODEX_DEFAULT_MODEL", "gpt-6.2-sol")
+            return match.group(2), "config_toml"
+    configured = _env_str("CCG_CODEX_DEFAULT_MODEL")
+    return (configured, "env") if configured else ("gpt-6.2-sol", "builtin")
+
+
+def detect_default_codex_model() -> str:
+    return _codex_model_default()[0]
 
 
 def list_cached_codex_models() -> list[str]:
@@ -2542,149 +2544,120 @@ def list_cached_codex_models() -> list[str]:
     ]
 
 
-def _parse_codex_jsonl(stdout_text: str) -> dict:
-    """Parse events emitted by `codex exec --json`."""
-    thread_id = None
-    messages: list[str] = []
-    usage = None
-    errors: list[str] = []
-
-    for raw_line in stdout_text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith("{"):
-            continue
+def _json_events(stdout: str):
+    for line in stdout.splitlines():
         try:
-            evt = json.loads(line)
-        except json.JSONDecodeError:
+            event = json.loads(line)
+        except ValueError:
             continue
-        etype = evt.get("type")
-        if etype == "thread.started" and evt.get("thread_id"):
-            thread_id = evt["thread_id"]
-        elif etype == "item.completed":
-            item = evt.get("item") or {}
-            if item.get("type") == "agent_message" and item.get("text"):
-                messages.append(item["text"])
-        elif etype == "turn.completed":
-            usage = evt.get("usage")
-        elif etype in ("error", "turn.failed"):
-            err = evt.get("error") or evt.get("message") or evt
-            errors.append(json.dumps(err, ensure_ascii=False) if isinstance(err, dict) else str(err))
+        if isinstance(event, dict):
+            yield event
 
+
+def _event_error(event):
+    error = event.get("error") or event.get("message") or event
+    return json.dumps(error, ensure_ascii=False) if isinstance(error, dict) else str(error)
+
+
+def _parse_codex_jsonl(stdout_text: str) -> dict:
+    thread_id = usage = model = None
+    messages, errors = [], []
+    completed = failed = False
+    for event in _json_events(stdout_text):
+        kind = event.get("type")
+        if kind in ("thread.started", "turn.started", "turn.completed"):
+            model = event.get("model") or model
+        if kind == "thread.started":
+            thread_id = event.get("thread_id") or thread_id
+        elif kind == "turn.started":
+            completed = False
+            messages.clear()
+        elif kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                messages.append(item["text"])
+        elif kind == "turn.completed":
+            completed = True
+            usage = event.get("usage")
+        elif kind in ("turn.failed", "error"):
+            failed = failed or kind == "turn.failed"
+            errors.append(_event_error(event))
     return {
-        "thread_id": thread_id,
-        "agent_message": "\n\n".join(messages).strip(),
-        "usage": usage,
-        "errors": errors,
+        "thread_id": thread_id, "usage": usage, "agent_message": "\n\n".join(messages).strip(),
+        "reported_model": model if isinstance(model, str) else None,
+        "completed": completed, "failed": failed, "errors": errors,
     }
 
 
-def _detect_codex_quota_error(
-    stdout_text: str,
-    stderr_text: str,
-    errors: list[str],
-    simulate: bool = False,
-) -> str | None:
-    """Detect Codex CLI rate-limit / quota exhaustion errors or simulation."""
-    if simulate or _env_bool("CCG_SIMULATE_CODEX_QUOTA"):
-        return "simulated_codex_quota_exhausted"
-
-    combined = "\n".join(errors) + "\n" + stderr_text + "\n" + stdout_text
-    for pattern in QUOTA_ERROR_PATTERNS:
-        match = re.search(pattern, combined, flags=re.IGNORECASE)
-        if match:
-            line_start = combined.rfind("\n", 0, match.start()) + 1
-            line_end = combined.find("\n", match.end())
-            if line_end == -1:
-                line_end = len(combined)
-            snippet = combined[line_start:line_end].strip()
-            return snippet[:200] if snippet else match.group(0)
+def _quota_diagnostic(text: str) -> str | None:
+    for line in text.splitlines():
+        if any(re.search(pattern, line, re.IGNORECASE) for pattern in QUOTA_ERROR_PATTERNS):
+            return line.strip()[:200]
     return None
 
 
-def _check_codex_cooldown(workdir: Path, retry_codex: bool) -> dict | None:
-    """Return active codex cooldown dict if within cooldown window, else None."""
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return None
-    cq = state.get("codex_quota")
-    if not isinstance(cq, dict) or not cq.get("exhausted"):
-        return None
+def _active_cooldown(quota: dict, engine: str) -> bool:
+    if not isinstance(quota, dict) or not quota.get("exhausted"):
+        return False
+    try:
+        exhausted = dt.datetime.fromisoformat(quota["exhausted_at"])
+    except (KeyError, ValueError, TypeError):
+        return False
+    if exhausted.tzinfo is None:
+        exhausted = exhausted.replace(tzinfo=dt.timezone.utc)
+    seconds = CLAUDE_COOLDOWN_SECONDS if engine == "claude" else CODEX_COOLDOWN_SECONDS
+    return (dt.datetime.now(dt.timezone.utc) - exhausted).total_seconds() < seconds
 
-    ts = now_iso()
-    if retry_codex:
-        cq["exhausted"] = False
-        cq["cleared_at"] = ts
-        cq["reason"] = "manual_retry_codex"
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-        return None
 
-    exhausted_at_str = cq.get("exhausted_at")
-    if exhausted_at_str:
-        try:
-            exhausted_dt = dt.datetime.fromisoformat(exhausted_at_str)
-            if exhausted_dt.tzinfo is None:
-                exhausted_dt = exhausted_dt.replace(tzinfo=dt.timezone.utc)
-            elapsed = (
-                dt.datetime.now(dt.timezone.utc) - exhausted_dt.astimezone(dt.timezone.utc)
-            ).total_seconds()
-            if elapsed < CODEX_COOLDOWN_SECONDS:
-                return cq
-        except ValueError:
-            pass
+def _cooldown(state, engine, retry=False):
+    quota = (state or {}).get(f"{engine}_quota") or {}
+    return quota if not retry and _active_cooldown(quota, engine) else None
 
-    cq["exhausted"] = False
-    cq["cleared_at"] = ts
-    cq["reason"] = "cooldown_expired"
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
-    return None
+
+def _apply_quota_result(state, engine, outcome, fallback_model, observed, diagnostic=None):
+    field = f"{engine}_quota"
+    current = state.get(field) or {}
+    if outcome == "quota_exhausted":
+        if _active_cooldown(current, engine):
+            state[field] = {**current, "fallback_model": fallback_model}
+        else:
+            state[field] = {"exhausted": True, "exhausted_at": now_iso(), "reason": outcome,
+                            "diagnostic": diagnostic, "fallback_model": fallback_model}
+    elif outcome == "ok" and current == observed and current.get("exhausted"):
+        state[field] = {**current, "exhausted": False, "cleared_at": now_iso(), "reason": "recovered"}
 
 
 def _parse_claude_json(stdout_text: str) -> dict:
-    """Parse JSON result emitted by `claude -p --output-format json` or `stream-json`."""
-    obj: dict | None = None
-    fallback_session_id: str | None = None
-    for raw_line in stdout_text.splitlines():
-        line = raw_line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            cand = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(cand, dict):
-            continue
-        if not fallback_session_id and cand.get("session_id"):
-            fallback_session_id = str(cand.get("session_id"))
-        if cand.get("type") == "result":
-            obj = cand
-    if obj is None:
-        obj = _extract_first_json_object(stdout_text)
-    if obj is None:
-        return {
-            "session_id": fallback_session_id,
-            "result": stdout_text.strip(),
-            "is_error": False,
-            "api_error_status": None,
-            "subtype": None,
-            "usage": None,
-            "model_usage": None,
-            "total_cost_usd": None,
-            "permission_denials": [],
-        }
+    result = {}
+    session = model = None
+    errors = []
+    for event in _json_events(stdout_text):
+        session = event.get("session_id") or session
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            model = event.get("model") or model
+        elif kind == "result":
+            result = event
+        elif kind in ("turn.failed", "error"):
+            errors.append(_event_error(event))
+    model_usage = result.get("modelUsage")
+    model = result.get("model") or model
+    if not model and isinstance(model_usage, dict) and len(model_usage) == 1:
+        model = next(iter(model_usage))
+    is_error = bool(result.get("is_error") or str(result.get("subtype", "")).startswith("error"))
+    text = result.get("result")
+    text = text.strip() if isinstance(text, str) else ""
+    if is_error:
+        errors.extend([text, *map(str, result.get("errors") or [])])
+        if result.get("api_error_status") in (429, 529, "429", "529"):
+            errors.append(f"HTTP status: {result['api_error_status']}")
     return {
-        "session_id": obj.get("session_id") or fallback_session_id,
-        "result": str(obj.get("result") or "").strip(),
-        "is_error": bool(obj.get("is_error")),
-        "api_error_status": obj.get("api_error_status"),
-        "subtype": obj.get("subtype"),
-        "usage": obj.get("usage"),
-        "model_usage": obj.get("modelUsage"),
-        "total_cost_usd": obj.get("total_cost_usd"),
-        "permission_denials": obj.get("permission_denials") or [],
+        "session_id": result.get("session_id") or session, "result": text, "completed": bool(result),
+        "reported_model": model if isinstance(model, str) else None, "errors": errors,
+        "is_error": is_error, "api_error_status": result.get("api_error_status"), "subtype": result.get("subtype"),
+        "usage": result.get("usage"), "model_usage": model_usage, "total_cost_usd": result.get("total_cost_usd"),
+        "permission_denials": result.get("permission_denials") or [],
     }
-
 
 def _apply_claude_streaming_env(env: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
     """Apply Claude CLI streaming watchdog & no-nonstreaming-fallback defaults to child env only.
@@ -2861,7 +2834,6 @@ def _run_claude_streaming(
 
     init_session_id: str | None = None
     init_tools: list[str] | None = None
-    result_obj: dict | None = None
     last_text_snippet = ""
 
     first_stdout_ts: float | None = None
@@ -2920,7 +2892,7 @@ def _run_claude_streaming(
             pass
 
     def _read_stdout() -> None:
-        nonlocal init_session_id, init_tools, result_obj, last_text_snippet
+        nonlocal init_session_id, init_tools, last_text_snippet
         nonlocal first_stdout_ts, first_stream_event_ts, last_stdout_ts
         nonlocal last_model_progress_ts, last_stream_ping_ts, last_progress_log_ts, result_ts
         nonlocal phase, in_api_stream, stream_event_count, ping_count
@@ -3073,7 +3045,6 @@ def _run_claude_streaming(
                                         if not pending_tools and phase == "tool_exec":
                                             phase = "model_wait"
                             elif ev_type == "result":
-                                result_obj = ev
                                 result_ts = now
                                 init_session_id = ev.get("session_id") or init_session_id
                                 in_api_stream = False
@@ -3239,7 +3210,6 @@ def _run_claude_streaming(
     with state_lock:
         raw_stdout = "".join(stdout_lines)
         raw_stderr = "".join(stderr_chunks)
-        snap_result_obj = result_obj
         snap_init_session_id = init_session_id
         snap_init_tools = list(init_tools) if init_tools is not None else None
         snap_last_progress_ts = last_model_progress_ts
@@ -3275,22 +3245,10 @@ def _run_claude_streaming(
 
     rc = proc.returncode if proc.returncode is not None else 1
 
-    if snap_result_obj is not None:
-        parsed = {
-            "session_id": snap_result_obj.get("session_id") or snap_init_session_id,
-            "result": str(snap_result_obj.get("result") or "").strip(),
-            "is_error": bool(snap_result_obj.get("is_error")),
-            "api_error_status": snap_result_obj.get("api_error_status"),
-            "subtype": snap_result_obj.get("subtype"),
-            "usage": snap_result_obj.get("usage"),
-            "model_usage": snap_result_obj.get("modelUsage"),
-            "total_cost_usd": snap_result_obj.get("total_cost_usd"),
-            "permission_denials": snap_result_obj.get("permission_denials") or [],
-        }
-    else:
-        parsed = _parse_claude_json(raw_stdout)
-        if not parsed.get("session_id") and snap_init_session_id:
-            parsed["session_id"] = snap_init_session_id
+    parsed = _parse_claude_json(raw_stdout)
+    if not parsed["session_id"] and snap_init_session_id:
+        parsed["session_id"] = snap_init_session_id
+    if not parsed["completed"]:
         if stalled:
             idle_reported = int(
                 snap_stall_idle_sec if snap_stall_idle_sec is not None else max(0.0, end_ts - snap_last_progress_ts)
@@ -3320,111 +3278,6 @@ def _run_claude_streaming(
     return rc, raw_stdout, raw_stderr, parsed, timed_out
 
 
-def _detect_claude_quota_error(
-    stdout_text: str,
-    stderr_text: str,
-    parsed: dict,
-    simulate: bool = False,
-) -> str | None:
-    """Detect Claude Code CLI rate-limit / quota / overloaded errors or simulation."""
-    if simulate or _env_bool("CCG_SIMULATE_CLAUDE_QUOTA"):
-        return "simulated_claude_quota_exhausted"
-
-    api_status = parsed.get("api_error_status")
-    if api_status in (429, 529, "429", "529"):
-        snippet = (parsed.get("result") or stderr_text or "").strip().splitlines()
-        msg = snippet[0][:160] if snippet else ""
-        return f"claude_api_error_status_{api_status}: {msg}".strip(": ")
-
-    combined = "\n".join(
-        [
-            str(parsed.get("result") or ""),
-            stderr_text,
-            stdout_text,
-        ]
-    )
-    for pattern in QUOTA_ERROR_PATTERNS:
-        match = re.search(pattern, combined, flags=re.IGNORECASE)
-        if match:
-            line_start = combined.rfind("\n", 0, match.start()) + 1
-            line_end = combined.find("\n", match.end())
-            if line_end == -1:
-                line_end = len(combined)
-            snippet = combined[line_start:line_end].strip()
-            return snippet[:200] if snippet else match.group(0)
-    return None
-
-
-def _check_claude_cooldown(workdir: Path, retry_claude: bool) -> dict | None:
-    """Return active Claude Code CLI cooldown dict if within cooldown window, else None."""
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return None
-    cq = state.get("claude_quota")
-    if not isinstance(cq, dict) or not cq.get("exhausted"):
-        return None
-
-    ts = now_iso()
-    if retry_claude:
-        cq["exhausted"] = False
-        cq["cleared_at"] = ts
-        cq["reason"] = "manual_retry_claude"
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-        return None
-
-    exhausted_at_str = cq.get("exhausted_at")
-    if exhausted_at_str:
-        try:
-            exhausted_dt = dt.datetime.fromisoformat(exhausted_at_str)
-            if exhausted_dt.tzinfo is None:
-                exhausted_dt = exhausted_dt.replace(tzinfo=dt.timezone.utc)
-            elapsed = (
-                dt.datetime.now(dt.timezone.utc) - exhausted_dt.astimezone(dt.timezone.utc)
-            ).total_seconds()
-            if elapsed < CLAUDE_COOLDOWN_SECONDS:
-                return cq
-        except ValueError:
-            pass
-
-    cq["exhausted"] = False
-    cq["cleared_at"] = ts
-    cq["reason"] = "cooldown_expired"
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
-    return None
-
-
-def _record_claude_quota_state(
-    workdir: Path,
-    exhausted: bool,
-    reason: str | None = None,
-    fallback_model: str = DEFAULT_OPUS_MODEL,
-) -> None:
-    """Persist Claude Code CLI quota exhaustion/recovery status into workflow_state.json."""
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return
-    ts = now_iso()
-    if exhausted:
-        state["claude_quota"] = {
-            "exhausted": True,
-            "exhausted_at": ts,
-            "fallback_model": fallback_model,
-            "reason": reason or "claude_cli_quota_exhausted",
-        }
-    else:
-        existing = state.get("claude_quota")
-        if not isinstance(existing, dict) or not existing.get("exhausted"):
-            return
-        state["claude_quota"] = {
-            "exhausted": False,
-            "cleared_at": ts,
-            "fallback_model": fallback_model,
-            "reason": reason or "claude_cli_recovered",
-        }
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
 
 
 def _load_swarm_quotas(
@@ -3474,36 +3327,6 @@ def _resolve_claude_fallback_target(
     return 2, opus_model, "SPAWN_SWARM_OPUS_ARCHITECT"
 
 
-def _record_codex_quota_state(
-    workdir: Path,
-    exhausted: bool,
-    reason: str | None = None,
-    fallback_model: str = DEFAULT_NEON_MODEL,
-) -> None:
-    """Persist Codex quota exhaustion/recovery status into workflow_state.json."""
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return
-    ts = now_iso()
-    if exhausted:
-        state["codex_quota"] = {
-            "exhausted": True,
-            "exhausted_at": ts,
-            "fallback_model": fallback_model,
-            "reason": reason or "codex_quota_exhausted",
-        }
-    else:
-        existing = state.get("codex_quota")
-        if not isinstance(existing, dict) or not existing.get("exhausted"):
-            return
-        state["codex_quota"] = {
-            "exhausted": False,
-            "cleared_at": ts,
-            "fallback_model": fallback_model,
-            "reason": reason or "codex_recovered",
-        }
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
 
 
 def _git_flag(workdir: Path) -> list[str]:
@@ -3675,6 +3498,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "codex_account": codex_account,
         "default_model": default_model,
         "available_models": available_models,
+        "capabilities": _capabilities(workdir),
         "gemini_api_cli": gemini_api_info,
     }
 
@@ -3695,24 +3519,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "low",
                 "Reply with CCG_CLAUDE_PING_OK only.",
             ]
-            c_proc = subprocess.run(
-                c_cmd,
-                cwd=str(workdir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
+            c_proc, c_timed_out = _capture_model(c_cmd, workdir, env, 120)
             c_parsed = _parse_claude_json(c_proc.stdout)
             c_ping_ok = (
-                c_proc.returncode == 0
+                not c_timed_out
+                and c_proc.returncode == 0
+                and c_parsed["completed"]
                 and not c_parsed["is_error"]
                 and "CCG_CLAUDE_PING_OK" in c_parsed["result"]
             )
             report["claude_ping"] = {
                 "ok": c_ping_ok,
                 "exit_code": c_proc.returncode,
+                "timed_out": c_timed_out,
                 "session_id": c_parsed["session_id"],
                 "result": c_parsed["result"],
                 "total_cost_usd": c_parsed["total_cost_usd"],
@@ -3736,20 +3555,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "--json",
                 "Reply with CCG_PING_OK only.",
             ]
-            ping_proc = subprocess.run(
-                cmd,
-                cwd=str(workdir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                check=False,
-            )
+            ping_proc, timed_out = _capture_model(cmd, workdir, env, 120)
             parsed = _parse_codex_jsonl(ping_proc.stdout)
-            ping_ok = ping_proc.returncode == 0 and "CCG_PING_OK" in parsed["agent_message"]
+            ping_ok = (
+                ping_proc.returncode == 0 and parsed["completed"] and not parsed["failed"]
+                and "CCG_PING_OK" in parsed["agent_message"]
+            )
             report["ping"] = {
                 "ok": ping_ok,
-                "exit_code": ping_proc.returncode,
+                "exit_code": 0 if ping_ok else 1,
+                "child_exit_code": ping_proc.returncode,
+                "reason": "timeout" if timed_out else None,
                 "thread_id": parsed["thread_id"],
                 "agent_message": parsed["agent_message"],
                 "usage": parsed["usage"],
@@ -3769,22 +3585,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "-o",
                 "json",
             ]
-            g_proc = subprocess.run(
-                g_cmd,
-                cwd=str(workdir),
-                env=gemini_env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
+            g_proc, g_timed_out = _capture_model(g_cmd, workdir, gemini_env, 60)
             g_payload = _extract_first_json_object(g_proc.stdout) or {}
             g_text = _extract_gemini_api_text(g_payload)
-            g_ping_ok = g_proc.returncode == 0 and "CCG_GEMINI_API_PING_OK" in g_text
+            g_ping_ok = not g_timed_out and g_proc.returncode == 0 and "CCG_GEMINI_API_PING_OK" in g_text
             report["gemini_api_ping"] = {
                 "ok": g_ping_ok,
                 "model": DEFAULT_GEMINI_API_PING_MODEL,
                 "exit_code": g_proc.returncode,
+                "timed_out": g_timed_out,
                 "interaction_id": g_payload.get("id"),
                 "reply": g_text,
                 "usage": g_payload.get("usage"),
@@ -3813,11 +3622,11 @@ def _gemini_or_host(workdir: Path, review: bool = False) -> tuple[str, str]:
     return "host", "host"
 
 
-def _codex_route_status(workdir: Path, retry: bool, env: dict[str, str]) -> tuple[bool, str]:
+def _codex_route_status(workdir: Path, snapshot: dict | None, retry: bool, env: dict[str, str]) -> tuple[bool, str]:
     auth_source = _codex_auth_source()
     if not auth_source:
         return False, "codex_not_logged_in"
-    cooldown = _check_codex_cooldown(workdir, retry)
+    cooldown = _cooldown(snapshot, "codex", retry)
     if cooldown is not None:
         return False, f"codex_cooldown_active ({cooldown.get('reason')})"
     try:
@@ -3839,6 +3648,7 @@ def cmd_route(args: argparse.Namespace) -> int:
     workdir = resolve_workdir(args.workdir)
     info = _harness_info(args, workdir)
     harness = info["harness"]
+    _, snapshot = _try_load_state(workdir)
     topology = _effective_topology(harness, workdir)
     antigravity = harness == "antigravity"
     codex_offline = harness == "codex" and _env_str("CODEX_SANDBOX_NETWORK_DISABLED").lower() in (
@@ -3862,8 +3672,8 @@ def cmd_route(args: argparse.Namespace) -> int:
 
     # --- Lead Architect 3-Tier Priority Chain ---
     # Tier 1: Local Claude Code CLI (claude-cli) — BLOCKED if claude_isolated (CN/IP/SSH guard)
-    # Tier 2: Antigravity built-in Claude Opus (claude-opus-5-5-high)
-    # Tier 3: Gemini 4 Carbon (gemini-4-carbon-high)
+    # Tier 2: Antigravity built-in Claude Opus
+    # Tier 3: Gemini Carbon
     claude_cli_ready = False
     if harness == "claude-code" or codex_offline:
         lead_tier = 2 if codex_offline else 1
@@ -3882,7 +3692,7 @@ def cmd_route(args: argparse.Namespace) -> int:
             f"-> gemini_handles_cn_ip_ops ({args.carbon_model})"
         ) if antigravity else "claude_cli_isolated -> host"
     else:
-        claude_cooldown = _check_claude_cooldown(workdir, args.retry_claude)
+        claude_cooldown = _cooldown(snapshot, "claude", args.retry_claude)
         if claude_cooldown is not None:
             claude_cli_status_msg = f"claude_cli_cooldown_active ({claude_cooldown.get('reason')})"
         else:
@@ -3946,7 +3756,7 @@ def cmd_route(args: argparse.Namespace) -> int:
             engine, model = _gemini_or_host(workdir, review=True)
             review = {"review_engine": engine, "review_selected": model}
     else:
-        ready, backend_reason = _codex_route_status(workdir, args.retry_codex, env)
+        ready, backend_reason = _codex_route_status(workdir, snapshot, args.retry_codex, env)
         backend_downgraded = not ready
         if ready:
             backend_engine, backend_selected = "codex-cli", detect_default_codex_model()
@@ -3996,106 +3806,135 @@ def cmd_route(args: argparse.Namespace) -> int:
         },
     }
 
-    state_path, state = _try_load_state(workdir)
-    if state is not None:
-        ts = now_iso()
-        if state.get("lead_model") != lead_selected:
-            state.setdefault("model_switches", []).append(
-                {
-                    "from": state.get("lead_model"),
-                    "to": lead_selected,
-                    "reason": lead_reason,
-                    "switched_at": ts,
-                }
-            )
-            state["lead_model"] = lead_selected
-        state["active_routing"] = routing
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
+    routing["capabilities"] = _capabilities(workdir)
+    if snapshot is not None:
+        review_fallback = ("host", "host") if codex_offline else _gemini_or_host(workdir, review=True)
 
-    print(json.dumps(routing, ensure_ascii=False, indent=2))
-    return 0
+        def record(state):
+            # Re-read quota after probing. A probe can overlap a task which
+            # starts a cooldown. Authentication alone does not end that cooldown.
+            if args.retry_claude and claude_cli_ready:
+                observed = snapshot.get("claude_quota") or {}
+                if not _active_cooldown(observed, "claude"):
+                    _apply_quota_result(state, "claude", "ok", None, observed)
+                if state.get("claude_quota") != observed and _cooldown(state, "claude"):
+                    if antigravity:
+                        model = args.opus_model if opus_available else args.carbon_model
+                        engine, tier = ("swarm-opus", 2) if opus_available else ("carbon", 3)
+                    else:
+                        engine = model = "host"
+                        tier = 2
+                        review_engine, review_model = review_fallback
+                        routing["backend_and_review"].update(review_engine=review_engine, review_selected=review_model)
+                    routing["architect_lead"].update(
+                        engine=engine, selected=model, tier=tier, downgraded=True,
+                        next_fallback_model=args.carbon_model if engine == "swarm-opus" else None,
+                        reason="claude_cli_cooldown_active",
+                    )
+            if args.retry_codex and backend_engine == "codex-cli":
+                observed = snapshot.get("codex_quota") or {}
+                if not _active_cooldown(observed, "codex"):
+                    _apply_quota_result(state, "codex", "ok", None, observed)
+                if state.get("codex_quota") != observed and _cooldown(state, "codex"):
+                    engine, model = backend_fallback
+                    routing["backend_and_review"].update(engine=engine, selected=model, downgraded=True,
+                                                       reason="codex_cooldown_active")
+                    if "review" in topology:
+                        review_engine, review_model = review_fallback
+                        routing["backend_and_review"].update(review_engine=review_engine, review_selected=review_model)
+            lead = routing["architect_lead"]
+            if state.get("lead_model") != lead["selected"]:
+                state.setdefault("model_switches", []).append({
+                    "from": state.get("lead_model"), "to": lead["selected"],
+                    "reason": lead["reason"], "switched_at": now_iso(),
+                })
+                state["lead_model"] = lead["selected"]
+            if args.claude_policy == "redact":
+                state.update(claude_cli_isolated=False, cn_policy_triggers=[])
+                state.pop("cn_gemini_only", None)
+            state["active_routing"] = {**routing, "state_saved": True}
+
+        routing.update(_state_result(_update_workflow(workdir, snapshot, record)))
+    return _emit(routing)
+
+
+def _archive_workflow(archive: Path, paths: list[Path]) -> None:
+    if archive.parent.is_symlink() or archive.is_symlink():
+        raise RunnerError(1, "unsafe_archive_path")
+    archive.mkdir(parents=True, exist_ok=True)
+    for path in paths:
+        target = archive / path.name
+        if target.exists() or target.is_symlink():
+            raise RunnerError(1, "archive_already_exists", archive_path=str(archive))
+    moved = []
+    try:
+        for path in paths:
+            target = archive / path.name
+            path.rename(target)
+            moved.append((target, path))
+    except OSError:
+        for target, path in reversed(moved):
+            target.rename(path)
+        raise
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    from ccg_roles import reset_role_assignments_for_init
+    from ccg_state import generate_workflow_id
+
     workdir = resolve_workdir(args.workdir)
+    state_path, snapshot = _try_load_state(workdir)
     ccg_dir = ensure_ccg_dir(workdir)
-    state_path = ccg_dir / "workflow_state.json"
-
-    if state_path.exists() and not args.force:
-        try:
-            existing = json.loads(state_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            existing = {}
-        if existing.get("status") != "completed":
-            print(
-                f"Active CCG workflow already exists at {state_path} "
-                f"(id={existing.get('workflow_id')}, phase={existing.get('current_phase')}, "
-                f"lead={existing.get('lead_model')}).\n"
-                f"Use 'resume' to continue from the checkpoint, or pass '--force' to overwrite.",
-                file=sys.stderr,
-            )
-            return 1
-
+    plan_path = ccg_dir / "plan.md"
+    goal = Path(args.goal_file).expanduser().read_text(encoding="utf-8") if args.goal_file else args.goal
     info = _harness_info(args, workdir)
     harness = info["harness"]
     lead_model = args.lead_model or TOPOLOGIES[harness]["architect_lead"][0]
-    claude_isolated, isolation_triggers = _check_claude_isolation_policy(
-        workdir,
-        args.goal,
-        force_isolate=bool(getattr(args, "isolate_claude", False)),
-        policy=args.claude_policy,
+    isolated, triggers = _check_claude_isolation_policy(
+        workdir, goal, force_isolate=args.isolate_claude, policy=args.claude_policy,
     )
-    if claude_isolated and lead_model == DEFAULT_CLAUDE_CLI_ENGINE:
+    if isolated and lead_model == DEFAULT_CLAUDE_CLI_ENGINE:
         lead_model = DEFAULT_CARBON_MODEL if harness == "antigravity" else "host"
-    ts = now_iso()
-    state = {
-        "workflow_id": f"ccg-{now_slug()}",
-        "harness": harness,
-        "created_at": ts,
-        "updated_at": ts,
-        "workdir": str(workdir),
-        "goal": args.goal,
-        "lead_model": lead_model,
-        "claude_cli_isolated": claude_isolated,
-        "cn_policy_triggers": isolation_triggers,
-        "model_switches": [],
-        "status": "in_progress",
-        "current_phase": "1_analyze",
-        "subtasks": {},
-        "claude_sessions": {},
-        "claude_quota": {"exhausted": False},
-        "codex_sessions": {},
-        "codex_quota": {"exhausted": False},
-        "notes": [],
-    }
-    saved_policy = _saved_external_gemini_policy(workdir)
-    if saved_policy is not None:
-        state.update(_gemini_policy_fields(saved_policy))
-    atomic_write_json(state_path, state)
+    result = {}
 
-    plan_path = ccg_dir / "plan.md"
-    if not plan_path.exists() or args.force:
-        plan_path.write_text(_format_plan_template(args.goal, lead_model, workdir, harness), encoding="utf-8")
-
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                **info,
-                "workflow_id": state["workflow_id"],
-                "workdir": str(workdir),
-                "state_path": str(state_path),
-                "plan_path": str(plan_path),
-                "lead_model": lead_model,
-                "current_phase": state["current_phase"],
-            },
-            ensure_ascii=False,
-            indent=2,
+    def initialize(state):
+        if (state or state_path.exists()) and not args.force and (
+            not state.get("session_only") and state.get("status") != "completed"
+        ):
+            raise RunnerError(1, "active_workflow", workflow_id=state.get("workflow_id"))
+        policy = (_saved_external_gemini_policy(workdir) if not state else None) or "off"
+        roles = reset_role_assignments_for_init(state, role_policy=args.role_policy)
+        artifacts = [*ccg_dir.glob("goal*"), *ccg_dir.glob("decisions*"),
+                     plan_path, ccg_dir / "notes.md", ccg_dir / "reviews"]
+        paths = [path for path in artifacts if path.exists() or path.is_symlink()]
+        if state or any(path.is_symlink() or path.is_file() or next(path.iterdir(), None) for path in paths):
+            archive = ccg_dir / "runs" / sanitize_id(state.get("workflow_id") or generate_workflow_id())
+            _archive_workflow(archive, paths)
+            result["archive_path"] = str(archive)
+        (ccg_dir / "decisions").mkdir(exist_ok=True)
+        (ccg_dir / "reviews").mkdir(exist_ok=True)
+        if goal is not None:
+            _atomic_write_text(ccg_dir / "goal.md", goal)
+        _atomic_write_text(plan_path, _format_plan_template(goal or "", lead_model, workdir, harness))
+        state.clear()
+        state.update(
+            **roles, workflow_id=generate_workflow_id(), harness=harness, created_at=now_iso(),
+            workdir=str(workdir), goal=goal or "", lead_model=lead_model, claude_cli_isolated=isolated,
+            cn_policy_triggers=triggers, model_switches=[], status="in_progress", current_phase="1_analyze",
+            subtasks={}, claude_sessions={}, claude_quota={"exhausted": False},
+            codex_sessions={}, codex_quota={"exhausted": False}, notes=[],
+            **_gemini_policy_fields(policy),
         )
-    )
-    return 0
 
+    saved = _update_workflow(workdir, snapshot, initialize, allow_missing=True)
+    _require_saved(saved)
+    state = saved["state"]
+    return _emit({
+        "ok": True, **info, **result, "workflow_id": state["workflow_id"], "workdir": str(workdir),
+        "state_path": str(state_path), "plan_path": str(plan_path), "lead_model": lead_model,
+        "current_phase": state["current_phase"], "role_policy": state["role_policy"],
+        "external_gemini_policy": state["external_gemini_policy"],
+    })
 
 def _parse_subtask_spec(spec: str) -> tuple[str, str, str | None, str | None]:
     parts = spec.split(":", 3)
@@ -4113,59 +3952,56 @@ def _parse_subtask_spec(spec: str) -> tuple[str, str, str | None, str | None]:
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
+    from ccg_state import evaluate_completion_gate, list_pending_decisions
+
     workdir = resolve_workdir(args.workdir)
-    state_path, state = load_state(workdir)
-    ts = now_iso()
+    _, snapshot = load_state(workdir)
+    specs = [_parse_subtask_spec(spec) for spec in args.subtask or []]
+    review = _validated_review_file(workdir, args.promote_review) if args.promote_review else None
 
-    if args.phase:
-        if args.phase not in VALID_PHASES:
-            print(f"Invalid phase '{args.phase}'. Allowed: {', '.join(VALID_PHASES)}", file=sys.stderr)
-            return 2
-        state["current_phase"] = args.phase
+    def checkpoint(state):
+        ts = now_iso()
+        if args.phase:
+            state["current_phase"] = args.phase
+        if args.status:
+            state["status"] = args.status
+        if args.lead_model and args.lead_model != state.get("lead_model"):
+            state.setdefault("model_switches", []).append({
+                "from": state.get("lead_model"), "to": args.lead_model,
+                "reason": "checkpoint_update", "switched_at": ts,
+            })
+            state["lead_model"] = args.lead_model
+        for name, status, owner, summary in specs:
+            task = state.setdefault("subtasks", {}).setdefault(name, {})
+            task.update(status=status, updated_at=ts, fallback_pending=status == "fallback_pending")
+            if owner is not None:
+                task["owner"] = owner
+            else:
+                task.setdefault("owner", "unassigned")
+            if summary is not None:
+                task["summary"] = summary
+        for note in args.note or []:
+            if note.strip():
+                state.setdefault("notes", []).append(f"[{ts}] {note.strip()}")
+        if args.phase == "5_done" or args.status == "completed":
+            gate = evaluate_completion_gate(state, workdir)
+            blocked = {item.get("task_id") for item in gate["blockers"] if item["type"] == "subtask"}
+            for task_id, task in state.get("subtasks", {}).items():
+                if task.get("fallback_pending") and task_id not in blocked:
+                    gate["blockers"].append({"type": "subtask", "task_id": task_id, "status": "fallback_pending"})
+            if gate["blockers"]:
+                raise RunnerError(2, "completion_blocked", can_complete=False, blockers=gate["blockers"])
+            state.update(current_phase="5_done", status="completed")
+        elif list_pending_decisions(workdir):
+            state["status"] = "waiting_user"
+        if review is not None:
+            _atomic_write_text(workdir / ".ccg" / "reviews" / "latest.md", review)
 
-    if args.status:
-        if args.status not in VALID_STATUSES:
-            print(f"Invalid status '{args.status}'. Allowed: {', '.join(VALID_STATUSES)}", file=sys.stderr)
-            return 2
-        state["status"] = args.status
-        if args.status == "completed" and not args.phase:
-            state["current_phase"] = "5_done"
-
-    if args.lead_model and args.lead_model != state.get("lead_model"):
-        state.setdefault("model_switches", []).append(
-            {
-                "from": state.get("lead_model"),
-                "to": args.lead_model,
-                "reason": "checkpoint_update",
-                "switched_at": ts,
-            }
-        )
-        state["lead_model"] = args.lead_model
-
-    subtasks = state.setdefault("subtasks", {})
-    for raw_spec in args.subtask or []:
-        name, status, owner, summary = _parse_subtask_spec(raw_spec)
-        entry = subtasks.get(name, {})
-        entry["status"] = status
-        if owner is not None:
-            entry["owner"] = owner
-        elif "owner" not in entry:
-            entry["owner"] = "unassigned"
-        if summary is not None:
-            entry["summary"] = summary
-        entry["updated_at"] = ts
-        subtasks[name] = entry
-
-    for note in args.note or []:
-        if note.strip():
-            state.setdefault("notes", []).append(f"[{ts}] {note.strip()}")
-
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
+    saved = _update_workflow(workdir, snapshot, checkpoint)
+    _require_saved(saved)
+    state = saved["state"]
     _mask_state_accounts(state)
-    print(json.dumps(state, ensure_ascii=False, indent=2))
-    return 0
-
+    return _emit(state)
 
 def cmd_status(args: argparse.Namespace) -> int:
     workdir = resolve_workdir(args.workdir)
@@ -4174,13 +4010,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("NO_ACTIVE_CCG_WORKFLOW")
         return 0
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    pending_path = workdir / ".ccg" / "decisions" / "pending.json"
+    from ccg_state import list_pending_decisions
+
+    pending = list_pending_decisions(workdir)
+    if pending:
+        state["pending_decision_data"] = pending[0]
+        state["pending_decisions"] = pending
     decisions_md = workdir / ".ccg" / "decisions.md"
-    if pending_path.exists():
-        try:
-            state["pending_decision_data"] = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            state["pending_decision_data"] = None
+    if (notes := decisions_md.with_name("notes.md")).is_file():
+        state["notes_file"] = str(notes)
     if decisions_md.exists():
         state["decisions_file"] = str(decisions_md)
     _mask_state_accounts(state)
@@ -4239,176 +4077,165 @@ def _record_external_gemini_decision(ccg_dir: Path, state: dict | None, answers:
 
 
 def cmd_decide(args: argparse.Namespace) -> int:
-    """Record user decisions (from grill-me / ask_question) or mid-run BTW constraints."""
-    workdir = resolve_workdir(args.workdir)
-    ccg_dir = ensure_ccg_dir(workdir)
-    pending_path = ccg_dir / "decisions" / "pending.json"
-
-    answers_obj = None
-    if args.answer_file:
-        raw_ans = Path(args.answer_file).expanduser().read_text(encoding="utf-8")
-        answers_obj = _extract_first_json_object(raw_ans) or {"raw": raw_ans.strip()}
-    elif args.answer_json:
-        answers_obj = _extract_first_json_object(args.answer_json) or {"raw": args.answer_json.strip()}
-    if args.external_gemini is not None:
-        answers_obj = {**(answers_obj or {}), "external_gemini_policy": args.external_gemini}
-
-    notes = [n.strip() for n in (args.note or []) if n and n.strip()]
-
-    if args.btw:
-        if not notes and answers_obj is None:
-            print("Error: --btw requires at least one --note or --answer-json.", file=sys.stderr)
-            return 2
-        body = [f"- {n}" for n in notes]
-        if answers_obj is not None:
-            body.append(f"- Context: `{json.dumps(answers_obj, ensure_ascii=False)}`")
-        dec_md = _append_decisions_md(ccg_dir, f"BTW User Constraint ({args.source})", body)
-        state_path, state = _try_load_state(workdir)
-        _record_external_gemini_decision(ccg_dir, state, answers_obj)
-        if state is not None:
-            ts = now_iso()
-            for n in notes:
-                state.setdefault("notes", []).append(f"[{ts}] [BTW] {n}")
-            state["updated_at"] = ts
-            atomic_write_json(state_path, state)
-        out = {
-            "recorded": True,
-            "mode": "btw",
-            "source": args.source,
-            "decisions_file": str(dec_md),
-            "notes": notes,
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 0
-
-    pending = None
-    if pending_path.exists():
-        try:
-            pending = json.loads(pending_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pending = None
-
-    heading = (
-        f"User Decision ({pending.get('source')} / {pending.get('task_id')})"
-        if pending
-        else f"User Decision ({args.source})"
+    from ccg_roles import format_roles_markdown, merge_role_assignments
+    from ccg_state import (
+        _materialize_legacy_pending, _sync_pending_mirror, generate_workflow_id,
+        legacy_pending_path, list_pending_decisions, pending_dir,
     )
-    body_lines: list[str] = []
-    if pending and pending.get("summary"):
-        body_lines.append(f"- **Topic**: {pending['summary']}")
-    if answers_obj is not None:
-        if isinstance(answers_obj, dict):
-            for k, v in answers_obj.items():
-                body_lines.append(f"- **{k}**: {v}")
+
+    workdir = resolve_workdir(args.workdir)
+    _, snapshot = _try_load_state(workdir)
+    ccg_dir = ensure_ccg_dir(workdir)
+    try:
+        raw = Path(args.answer_file).expanduser().read_text(encoding="utf-8") if args.answer_file else args.answer_json
+        answers = json.loads(raw) if raw and raw.strip() else {}
+        if not isinstance(answers, dict):
+            raise ValueError
+        raw_roles = (Path(args.roles_file).expanduser().read_text(encoding="utf-8")
+                     if args.roles_file else args.roles_json)
+        incoming = json.loads(raw_roles) if raw_roles is not None else None
+        if raw_roles is not None and (not isinstance(incoming, dict) or not incoming):
+            raise ValueError
+    except (OSError, ValueError):
+        raise RunnerError(2, "invalid_decision_json") from None
+    if args.external_gemini is not None:
+        answers["external_gemini_policy"] = args.external_gemini
+    notes = [note.strip() for note in args.note or [] if note.strip()]
+    if args.btw and (args.decision_id or incoming is not None or not (notes or answers)):
+        raise RunnerError(2, "invalid_btw_arguments")
+    if raw is not None and not answers and not args.confirm_recommended:
+        raise RunnerError(2, "confirm_recommended_required")
+    known_models = (set(list_cached_codex_models()) or None) if incoming is not None else None
+    result = {}
+
+    def record(state):
+        queue = list_pending_decisions(workdir)
+        ids = [item["id"] for item in queue]
+        pending = None
+        answer_pending = not args.btw and (
+            (incoming is None and args.external_gemini is None) or args.decision_id is not None
+            or raw is not None or args.confirm_recommended
+        )
+        if answer_pending:
+            if args.decision_id:
+                pending = next((item for item in queue if item["id"] == args.decision_id), None)
+                if pending is None:
+                    raise RunnerError(2, "unknown_decision_id", pending_ids=ids)
+            elif len(queue) > 1:
+                raise RunnerError(2, "decision_id_required", pending_ids=ids)
+            elif queue:
+                pending = queue[0]
+            if not answers and not args.confirm_recommended and (pending or not notes):
+                raise RunnerError(2, "confirm_recommended_required")
+
+        policy = _gemini_decision(answers)
+        warnings = []
+        if incoming is not None:
+            if not state:
+                state.update(workflow_id=generate_workflow_id(), session_only=True, status="in_progress")
+            effective = _restrict_gemini_policy(policy or _saved_external_gemini_policy(workdir) or "all")
+            state_fields, warnings = merge_role_assignments(
+                state, incoming, source=args.source if args.source != "user" else "user_decision",
+                external_gemini_authorized=effective != "off", known_codex_models=known_models,
+            )
+            for role, spec in state_fields["role_assignments"].items():
+                if spec["engine"] == "gemini-api" and effective == "review_only" and role.split(".")[0] != "review":
+                    raise RunnerError(2, "external_gemini_unauthorized", role=role)
+            state.update(state_fields)
+        _record_external_gemini_decision(ccg_dir, state if state else None, answers)
+        if args.btw:
+            lines = notes + ([f"Context: `{json.dumps(answers, ensure_ascii=False)}`"] if answers else [])
+            file = _append_notes(ccg_dir, f"BTW User Constraint ({args.source})", lines)
+            if state:
+                state.setdefault("notes", []).extend(f"[{now_iso()}] [BTW] {note}" for note in notes)
+            result.update(recorded=True, mode="btw", source=args.source, notes_file=str(file), notes=notes)
         else:
-            body_lines.append(f"- **Answers**: `{json.dumps(answers_obj, ensure_ascii=False)}`")
-    for n in notes:
-        body_lines.append(f"- **Constraint**: {n}")
-    if not body_lines:
-        body_lines.append("- Confirmed by user (proceed with recommended plan).")
+            source = pending.get("source") if pending else args.source
+            task_id = pending.get("task_id") if pending else None
+            session = pending.get("session_id") if pending else None
+            thread = pending.get("thread_id") if pending else None
+            heading = f"User Decision ({source} / {task_id})" if pending else f"User Decision ({source})"
+            body = [f"- **Topic**: {pending['summary']}"] if pending and pending.get("summary") else []
+            body.extend(f"- **{key}**: {value}" for key, value in answers.items())
+            body.extend(f"- **Constraint**: {note}" for note in notes)
+            if incoming is not None:
+                body.append(format_roles_markdown(state["role_assignments"], state["role_assignment_meta"]))
+            if not body:
+                body.append("- Confirmed by user (proceed with recommended plan).")
+            dec_md = _append_decisions_md(ccg_dir, heading, body)
+            prompt = None
+            if pending:
+                dec_id = pending["id"]
+                archived = {**pending, "resolved_at": now_iso(), "answers": answers, "notes": notes}
+                atomic_write_json(ccg_dir / "decisions" / f"resolved_{dec_id}.json", archived)
+                if session or thread:
+                    prompt = ccg_dir / "decisions" / f"resume_{dec_id}_prompt.txt"
+                    _atomic_write_text(prompt, "\n".join([
+                        "The user has answered your escalation question(s).", "", *body, "",
+                        f"Full decision log: `{dec_md}`.",
+                        "Continue the task using these confirmed decisions. Emit <CCG_DECISION> for another blocking choice.", "",
+                    ]))
+                queue.remove(pending)
+                # Use the queue primitives inside this state transaction. The
+                # public resolve helper takes its own lock.
+                _materialize_legacy_pending(workdir, queue)
+                _sync_pending_mirror(workdir, queue)
+                (pending_dir(workdir) / f"{dec_id}.json").unlink(missing_ok=True)
+            if state:
+                if queue:
+                    state.update(status="waiting_user", pending_decision=str(legacy_pending_path(workdir)))
+                else:
+                    if state.get("status") == "waiting_user":
+                        state["status"] = "in_progress"
+                    state.pop("pending_decision", None)
+                state["english_sync_required"] = True
+                summary = notes[0] if notes else (pending or {}).get("summary", "User decision recorded")
+                state.setdefault("notes", []).append(f"[{now_iso()}] Decision resolved: {summary}")
+            next_action = "CONTINUE_WORKFLOW"
+            if source == "claude-cli" and session:
+                next_action = "RESUME_CLAUDE_EXEC"
+            elif source in ("codex-cli", "codex-review") and thread:
+                next_action = "RESUME_CODEX_EXEC"
+            result.update(recorded=True, mode="decision", decisions_file=str(dec_md), source=source,
+                          task_id=task_id, session_id=session, thread_id=thread, next_action=next_action,
+                          resume_prompt_file=str(prompt) if prompt else None, resolved_pending=pending is not None,
+                          pending_ids=[item["id"] for item in queue], warnings=warnings,
+                          english_sync_required=True)
+        if not state:
+            # Preserve the pre-init policy and notes without creating a workflow.
+            raise _NoStateWrite({"saved": True})
 
-    dec_md = _append_decisions_md(ccg_dir, heading, body_lines)
-
-    resume_prompt_file = None
-    resolved_source = pending.get("source") if pending else args.source
-    resolved_task_id = pending.get("task_id") if pending else None
-    resolved_session_id = pending.get("session_id") if pending else None
-    resolved_thread_id = pending.get("thread_id") if pending else None
-
-    if pending is not None:
-        dec_id = sanitize_id(str(pending.get("id") or now_slug()))
-        archived = dict(pending)
-        archived["resolved_at"] = now_iso()
-        archived["answers"] = answers_obj
-        archived["notes"] = notes
-        atomic_write_json(ccg_dir / "decisions" / f"resolved_{dec_id}.json", archived)
-        try:
-            pending_path.unlink()
-        except OSError:
-            pass
-
-        if resolved_session_id or resolved_thread_id:
-            resume_path = ccg_dir / "decisions" / f"resume_{dec_id}_prompt.txt"
-            host = pending.get("harness", "antigravity")
-            resume_lines = [
-                f"The user has answered your escalation question(s) via {'Antigravity' if host == 'antigravity' else host}:",
-                "",
-                *body_lines,
-                "",
-                f"Full decision & BTW constraint log: `{dec_md}`.",
-                "Proceed immediately with the task strictly following these confirmed decisions. "
-                "If you encounter another blocking choice, emit `<CCG_DECISION>...</CCG_DECISION>` again; "
-                "for non-blocking notes, emit `<CCG_BTW>...</CCG_BTW>`.",
-                "",
-            ]
-            resume_path.write_text("\n".join(resume_lines), encoding="utf-8")
-            resume_prompt_file = str(resume_path)
-
-    state_path, state = _try_load_state(workdir)
-    _record_external_gemini_decision(ccg_dir, state, answers_obj)
-    if state is not None:
-        ts = now_iso()
-        if state.get("status") == "waiting_user":
-            state["status"] = "in_progress"
-        state.pop("pending_decision", None)
-        summary_note = notes[0] if notes else (pending.get("summary") if pending else "User decision recorded")
-        state.setdefault("notes", []).append(f"[{ts}] Decision resolved: {summary_note}")
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-
-    next_action = "CONTINUE_WORKFLOW"
-    if resolved_source == "claude-cli" and resolved_session_id:
-        next_action = "RESUME_CLAUDE_EXEC"
-    elif resolved_source in ("codex-cli", "codex-review") and resolved_thread_id:
-        next_action = "RESUME_CODEX_EXEC"
-
-    out = {
-        "recorded": True,
-        "mode": "decision",
-        "decisions_file": str(dec_md),
-        "resolved_pending": pending is not None,
-        "source": resolved_source,
-        "task_id": resolved_task_id,
-        "session_id": resolved_session_id,
-        "thread_id": resolved_thread_id,
-        "resume_prompt_file": resume_prompt_file,
-        "next_action": next_action,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0
-
+    saved = _update_workflow(workdir, snapshot, record, allow_missing=True)
+    _require_saved(saved)
+    return _emit(result)
 
 def cmd_resume(args: argparse.Namespace) -> int:
     workdir = resolve_workdir(args.workdir)
-    state_path, state = load_state(workdir)
+    _, snapshot = load_state(workdir)
     harness, harness_reason = _detect_harness(args.harness, workdir)
-    ts = now_iso()
+    state = snapshot
+    if args.harness != "auto" or args.new_lead_model:
+        def record(current):
+            if args.harness != "auto":
+                current["harness"] = args.harness
+            if args.new_lead_model and args.new_lead_model != current.get("lead_model"):
+                current.setdefault("model_switches", []).append({
+                    "from": current.get("lead_model"), "to": args.new_lead_model,
+                    "reason": args.reason or "quota_or_user_switch", "switched_at": now_iso(),
+                })
+                current["lead_model"] = args.new_lead_model
 
-    changed = False
-    if args.harness != "auto" and args.harness != state.get("harness"):
-        state["harness"] = args.harness
-        changed = True
-    if args.new_lead_model and args.new_lead_model != state.get("lead_model"):
-        state.setdefault("model_switches", []).append(
-            {
-                "from": state.get("lead_model"),
-                "to": args.new_lead_model,
-                "reason": args.reason or "quota_or_user_switch",
-                "switched_at": ts,
-            }
-        )
-        state["lead_model"] = args.new_lead_model
-        changed = True
-    if changed:
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
+        saved = _update_workflow(workdir, snapshot, record)
+        _require_saved(saved)
+        state = saved["state"]
 
     git_status_text = "(not a git repository)"
     if get_git_dir(workdir) is not None:
         gproc = subprocess.run(
             ["git", "-C", str(workdir), "status", "--short"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=5,
             check=False,
         )
@@ -4435,7 +4262,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         tid = info.get("claude_session_id") or info.get("codex_thread_id") or "-"
         summary = (info.get("summary") or "").replace("|", "\\|")
         subtask_rows.append(f"| `{name}` | `{st}` | `{owner}` | `{tid}` | {summary} |")
-        if st in ("in_progress", "pending", "failed", "blocked"):
+        if st in ("running", "in_progress", "pending", "failed", "blocked", "partial", "incomplete", "fallback_pending"):
             next_candidates.append(f"`{name}` ({st}, owner={owner})")
 
     claude_sessions = state.get("claude_sessions", {})
@@ -4538,74 +4365,324 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return 0
 
 
-def _update_state_after_codex(
-    workdir: Path,
-    task_id: str,
-    exit_code: int,
-    thread_id: str | None,
-    report_path: Path,
-    summary_text: str,
-) -> None:
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return
-    ts = now_iso()
-    if thread_id:
-        state.setdefault("codex_sessions", {})[task_id] = thread_id
-    subtasks = state.setdefault("subtasks", {})
-    entry = subtasks.get(task_id, {})
-    entry["status"] = "done" if exit_code == 0 else "failed"
-    entry.setdefault("owner", "codex")
-    entry["artifact"] = str(report_path)
-    if thread_id:
-        entry["codex_thread_id"] = thread_id
-    short_summary = summary_text.strip().splitlines()[0][:160] if summary_text.strip() else ""
-    if short_summary:
-        entry["summary"] = short_summary
-    entry["updated_at"] = ts
-    subtasks[task_id] = entry
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
+def _emit(data: dict, code: int = 0) -> int:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    return code
 
 
-def _update_state_after_claude(
-    workdir: Path,
-    task_id: str,
-    exit_code: int,
-    session_id: str | None,
-    report_path: Path,
-    summary_text: str,
-    add_dirs: list[str],
-    effective_sandbox: str,
-) -> None:
-    state_path, state = _try_load_state(workdir)
-    if state is None:
-        return
-    ts = now_iso()
-    if session_id:
-        state.setdefault("claude_sessions", {})[task_id] = session_id
-        state.setdefault("claude_session_sandboxes", {})[session_id] = effective_sandbox
-        if add_dirs or session_id in state.get("claude_session_add_dirs", {}):
-            state.setdefault("claude_session_add_dirs", {})[session_id] = add_dirs
-    subtasks = state.setdefault("subtasks", {})
-    entry = subtasks.get(task_id, {})
-    entry["status"] = "done" if exit_code == 0 else "failed"
-    entry.setdefault("owner", DEFAULT_CLAUDE_CLI_ENGINE)
-    entry["artifact"] = str(report_path)
-    if session_id:
-        entry["claude_session_id"] = session_id
-    if add_dirs or "add_dirs" in entry:
-        entry["add_dirs"] = add_dirs
-    short_summary = summary_text.strip().splitlines()[0][:160] if summary_text.strip() else ""
-    if short_summary:
-        entry["summary"] = short_summary
-    entry["updated_at"] = ts
-    subtasks[task_id] = entry
-    state["updated_at"] = ts
-    atomic_write_json(state_path, state)
+def _result(code, *, child_exit_code=None, started=False, resumable=False,
+            status=None, reason=None, action=None, **fields):
+    from ccg_state import build_result_checks
+
+    return {
+        "exit_code": code, "child_exit_code": child_exit_code, "started": started,
+        "role": None, "requested_model": None, "requested_effort": None,
+        "model_source": None, "reported_model": None, "assignment_revision": None,
+        "resumable": resumable, "status": status or ("done" if code == 0 else "blocked"),
+        "reason": reason, "action": action,
+        "checks": build_result_checks(
+            process="ok" if child_exit_code == 0 else "failed" if started else "skipped",
+            model=("ok" if status in ("done", "blocked") else status or "ok") if started else "skipped",
+        ),
+        **fields,
+    }
+
+
+def _capture_model(cmd, workdir, env, timeout, prompt=None):
+    options = {"stdin": subprocess.DEVNULL} if prompt is None else {"input": prompt}
+    try:
+        proc = subprocess.run(
+            cmd, cwd=workdir, env=env, capture_output=True, timeout=_effective_timeout(timeout),
+            encoding="utf-8", errors="replace", **options,
+        )
+    except subprocess.TimeoutExpired as exc:
+        def as_text(value):
+            return value.decode("utf-8", "replace") if isinstance(value, bytes) else value or ""
+
+        return subprocess.CompletedProcess(cmd, None, as_text(exc.stdout), as_text(exc.stderr)), True
+    return proc, False
+
+
+def _model_outcome(child, text, *, completed, failed=False, timed_out=False):
+    if timed_out:
+        return 1, "failed", "timeout"
+    decision = completed and bool(_parse_ccg_decisions_and_btw(text)[0])
+    if failed or (child != 0 and not (child == EXIT_NEEDS_USER_DECISION and decision)):
+        return 1, "failed", "child_failed"
+    if not completed or not text.strip():
+        return 1, "incomplete", "missing_final_output"
+    if decision:
+        return EXIT_NEEDS_USER_DECISION, "blocked", "user_decision_required"
+    return 0, "done", None
+
+
+def _diagnostic_outcome(code, diagnostics, timed_out=False):
+    from ccg_roles import classify_model_or_effort_error
+
+    if timed_out or code in (0, EXIT_NEEDS_USER_DECISION):
+        return None, None
+    if classify_model_or_effort_error(diagnostics):
+        return "invalid_model_or_effort", None
+    quota = _quota_diagnostic(diagnostics)
+    return ("quota_exhausted", quota) if quota else (None, None)
+
+
+def _git(workdir: Path, *args):
+    return subprocess.run(
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(workdir), *args],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+    )
+
+
+def _git_status_paths(workdir):
+    try:
+        root = _git(workdir, "rev-parse", "--show-toplevel")
+        status = _git(workdir, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if root.returncode or status.returncode:
+        return None
+    top = Path(root.stdout.rstrip("\n"))
+    result = {}
+    rows = iter(status.stdout.split("\0"))
+    for row in rows:
+        if not row:
+            continue
+        kind, name = row[:2], row[3:]
+        names = [name, next(rows, "")] if "R" in kind or "C" in kind else [name]
+        for name in names:
+            if not name or ".ccg" in Path(name).parts:
+                continue
+            path = top / name
+            try:
+                stat = path.lstat()
+                signature = (stat.st_mode, stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                signature = None
+            result[Path(os.path.relpath(path, workdir)).as_posix()] = (kind, signature)
+    return result
+
+
+class _TaskRun:
+    def __init__(self, args, *, task_id=None):
+        from ccg_roles import (
+            RoleAssignmentConflictError, RoleAssignmentRequiredError, RoleValidationError,
+            resolve_execution_binding,
+        )
+
+        from ccg_roles import ENGINE_EFFORTS
+
+        self.args = args
+        self.workdir = resolve_workdir(args.workdir)
+        self.task_id = task_id or args.task_id
+        self.safe_id = sanitize_id(self.task_id)
+        self.attempt_id = uuid4().hex[:12]
+        self.attempt = 1
+        self.started = False
+        self.before = None
+        self.ccg = self.workdir / ".ccg"
+        _, self.snapshot = _try_load_state(self.workdir)
+        self.info = _harness_info(args, self.workdir)
+        defaults = {
+            "claude-exec": (DEFAULT_CLAUDE_CLI_MODEL, "high", "env" if _env_str("CCG_CLAUDE_CLI_MODEL") else "builtin"),
+            "gemini-exec": (DEFAULT_GEMINI_API_MODEL, None, "env" if _env_str("CCG_GEMINI_API_MODEL") else "builtin"),
+            "gemini-review": (DEFAULT_GEMINI_API_REVIEW_MODEL, None,
+                              "env" if _env_str("CCG_GEMINI_API_REVIEW_MODEL") else "builtin"),
+        }
+        if args.command in ("codex-exec", "codex-review"):
+            model, source = _codex_model_default()
+            effort = "xhigh" if args.command == "codex-exec" else "ultra"
+        else:
+            model, effort, source = defaults[args.command]
+        try:
+            role = resolve_execution_binding(
+                args.command, self.snapshot, explicit_role=args.role, cli_model=args.model,
+                cli_effort=getattr(args, "effort", None), fallback_model=model, fallback_effort=effort,
+                fallback_source=source,
+            )
+        except (RoleAssignmentConflictError, RoleAssignmentRequiredError, RoleValidationError) as exc:
+            details = exc.to_dict()
+            reason = details.pop("error", "role_assignment_required")
+            details.pop("exit_code")
+            details.setdefault("role", args.role)
+            details.setdefault("requested_model", args.model)
+            details.setdefault("requested_effort", getattr(args, "effort", None))
+            details.setdefault("model_source", None)
+            details.setdefault("assignment_revision", ((self.snapshot or {}).get("role_assignment_meta") or {}).get("revision"))
+            raise RunnerError(exc.exit_code, reason, reported_model=None, **details) from None
+        args.role_result = {key: value for key, value in role.items() if key not in ("engine", "scope")}
+        self.engine = role.pop("engine")
+        self.scope = role.pop("scope")
+        self.info.update(role, reported_model=None)
+        args.model, args.effort = role["requested_model"], role["requested_effort"]
+        if args.effort is not None and args.effort not in (ENGINE_EFFORTS[self.engine] or ()):
+            raise RunnerError(1, "invalid_model_or_effort", action="CHECK_MODEL_OR_EFFORT")
+        self.owner = "codex" if self.engine == "codex-cli" else self.engine
+
+    def scoped_prompt(self, prompt):
+        if not self.scope:
+            return prompt
+        scope = "\n".join(f"- {path}" for path in self.scope)
+        return f"{prompt.rstrip()}\n\n## Assigned scope ({self.info['role']})\n{scope}\n"
+
+    def begin(self, *, write=False):
+        from ccg_state import generate_workflow_id
+
+        saved = {"saved": False}
+        if self.snapshot is not None:
+            def mark_running(state):
+                state.setdefault("workflow_id", generate_workflow_id())
+                task = state.setdefault("subtasks", {}).setdefault(self.task_id, {})
+                self.attempt = task.get("attempt", 0) + 1
+                task.update(status="running", updated_at=now_iso(), attempt=self.attempt,
+                            attempt_id=self.attempt_id, fallback_pending=False)
+                task.setdefault("owner", self.owner)
+                if self.args.command == "claude-exec" and self.args.claude_policy == "redact":
+                    state.update(claude_cli_isolated=False, cn_policy_triggers=[])
+                    state.pop("cn_gemini_only", None)
+
+            saved = _update_workflow(self.workdir, self.snapshot, mark_running)
+            if saved["saved"] and not self.snapshot.get("workflow_id"):
+                self.snapshot = {**self.snapshot, "workflow_id": saved["state"]["workflow_id"]}
+        if write and self.scope:
+            self.before = _git_status_paths(self.workdir)
+        return saved
+
+    def report(self, path, text):
+        _, current = _try_load_state(self.workdir)
+        if (self.snapshot is not None and current is None
+                or (self.snapshot or {}).get("workflow_id") != (current or {}).get("workflow_id")):
+            path = path.with_name(f"{path.stem}-{self.attempt_id}{path.suffix}")
+        _atomic_write_text(path, text)
+        return path
+
+    def finish(self, code, *, status, reason=None, action=None, child=None, text="", report=None,
+               session=None, thread=None, cache_session=True, interaction=None, add_dirs=None, sandbox=None,
+               quota=None, fallback_model=None, fallback_engine=None, diagnostic=None, promote=None,
+               review_alias=None, **fields):
+        from ccg_roles import find_out_of_scope_changes
+        from ccg_state import generate_workflow_id, legacy_pending_path, pending_dir, record_subtask_and_pending
+
+        decision, notes = _parse_ccg_decisions_and_btw(text) if code in (0, EXIT_NEEDS_USER_DECISION) else (None, [])
+        task = {
+            "status": status, "effective_engine": fallback_engine or self.engine,
+            "effective_model": fallback_model or self.args.model,
+            "fallback_pending": code == EXIT_QUOTA_EXHAUSTED,
+        }
+        if report:
+            task["artifact"] = str(report)
+        if text.strip():
+            task["summary"] = text.strip().splitlines()[0][:160]
+        if session and cache_session:
+            task["claude_session_id"] = session
+        if thread and cache_session:
+            task["codex_thread_id"] = thread
+        if add_dirs is not None:
+            task["add_dirs"] = add_dirs
+        if fallback_engine:
+            task.update(fallback_from=self.engine, fallback_prompt_file=fields["fallback_prompt_file"])
+        if self.before is not None:
+            after = _git_status_paths(self.workdir)
+            if after is not None:
+                changed = sorted(path for path in self.before.keys() | after.keys()
+                                 if self.before.get(path) != after.get(path))
+                fields["out_of_scope_changes"] = find_out_of_scope_changes(changed, self.scope)
+                task["out_of_scope_changes"] = fields["out_of_scope_changes"]
+
+        promoted = False
+
+        def persist(state):
+            nonlocal promoted
+            if notes:
+                _append_notes(self.ccg, f"BTW from `{self.owner}` (`{self.task_id}`)", notes)
+            if promote is not None:
+                latest, content, primary = promote
+                if review_alias is not None:
+                    _atomic_write_text(review_alias, content)
+                if primary or not latest.exists():
+                    _atomic_write_text(latest, content)
+                    promoted = True
+            if not state:
+                raise _NoStateWrite({"saved": False})
+            entry = state.setdefault("subtasks", {}).setdefault(self.task_id, {})
+            if not decision:
+                entry.update(task, updated_at=now_iso())
+                entry.setdefault("owner", self.owner)
+            if thread and cache_session:
+                state.setdefault("codex_sessions", {})[self.task_id] = thread
+            if session and cache_session:
+                state.setdefault("claude_sessions", {})[self.task_id] = session
+                state.setdefault("claude_session_sandboxes", {})[session] = sandbox
+                if add_dirs or session in state.get("claude_session_add_dirs", {}):
+                    state.setdefault("claude_session_add_dirs", {})[session] = add_dirs or []
+            if quota:
+                engine = self.engine.partition("-")[0]
+                observed = (self.snapshot or {}).get(f"{engine}_quota") or {}
+                _apply_quota_result(state, engine, quota, fallback_model, observed, diagnostic)
+            if fallback_engine and self.engine == "claude-cli" and not (
+                self.info["harness"] == "codex" and sandbox == "read-only"
+            ) and state.get("lead_model") != fallback_model:
+                state.setdefault("model_switches", []).append({
+                    "from": state.get("lead_model"), "to": fallback_model,
+                    "reason": reason, "switched_at": now_iso(),
+                })
+                state["lead_model"] = fallback_model
+
+        if decision:
+            if self.snapshot is None or not self.snapshot.get("workflow_id"):
+                def identify(state):
+                    if not state:
+                        state.update(status="in_progress", session_only=True, harness=self.info["harness"])
+                    state.setdefault("workflow_id", generate_workflow_id())
+
+                identified = _update_workflow(self.workdir, self.snapshot, identify, allow_missing=True)
+                if identified["saved"]:
+                    self.snapshot = identified["state"]
+            else:
+                identified = {"saved": True}
+            if identified["saved"]:
+                source = "codex-review" if self.args.command == "codex-review" else self.engine
+                pending = {
+                    **decision, "source": source, "harness": self.info["harness"],
+                    "session_id": session if cache_session else None,
+                    "thread_id": thread if cache_session else None, "interaction_id": interaction,
+                    "report_path": str(report), "btw_notes": notes,
+                }
+                saved = record_subtask_and_pending(
+                    self.workdir, self.task_id, task, pending, exit_code=code, attempt=self.attempt,
+                    expect_workflow_id=self.snapshot["workflow_id"],
+                )
+                if saved["saved"]:
+                    decision_id = saved["pending"]["id"]
+                    fields.update(decision_id=decision_id, needs_user_decision=True, decision=decision,
+                                  decision_file=str(legacy_pending_path(self.workdir)),
+                                  pending_decision_file=str(pending_dir(self.workdir) / f"{decision_id}.json"))
+                    metadata = _update_workflow(self.workdir, self.snapshot, persist)
+                    if not metadata["saved"]:
+                        saved = metadata
+            else:
+                saved = identified
+            action = "ASK_USER_VIA_GRILL_ME_AND_RESUME"
+            fields.update(needs_user_decision=True, decision=decision)
+        else:
+            saved = _update_workflow(self.workdir, self.snapshot, persist, allow_missing=True)
+
+        if promote is not None or "updated_latest" in fields:
+            fields["updated_latest"] = promoted
+        if diagnostic is not None:
+            fields["diagnostic"] = diagnostic
+        if fallback_engine:
+            fields.update(notify_user=True, fallback_pending=True, effective_engine=fallback_engine,
+                          effective_model=fallback_model, fallback_engine=fallback_engine, fallback_model=fallback_model)
+        return _emit(_result(
+            code, child_exit_code=child, started=self.started, resumable=bool((cache_session and (thread or session)) or interaction),
+            status=status, reason=reason, action=action, **self.info, **fields,
+            **_state_result(saved), task_id=self.task_id, btw_notes=notes,
+        ), code)
 
 
 def _emit_claude_fallback(
+    run: _TaskRun,
     workdir: Path,
     ccg_dir: Path,
     task_id: str,
@@ -4618,6 +4695,8 @@ def _emit_claude_fallback(
     action: str,
     reason: str,
     redact: bool = False,
+    diagnostic=None, child=None, session=None, report=None,
+    add_dirs=None, cache_session=True,
 ) -> int:
     """Write the Claude CLI fallback bundle and exit 42."""
     review = info["harness"] == "codex" and sandbox == "read-only"
@@ -4626,17 +4705,18 @@ def _emit_claude_fallback(
         if fallback_engine == "gemini-api":
             action = "FALLBACK_TO_GEMINI_API"
     role = "Reviewer" if review else "Lead Architect"
-    _record_claude_quota_state(workdir, True, reason, fallback_model)
     safe_id = sanitize_id(task_id)
     fb_path = ccg_dir / "tasks" / f"{safe_id}_claude_fallback_prompt.md"
     expected_report = ccg_dir / "tasks" / f"{safe_id}.md"
 
     fb_workdir = "." if redact else str(workdir)
-    fb_reason = reason
+    fb_reason = f"{reason}: {diagnostic}" if diagnostic else reason
     fb_expected_report = f".ccg/tasks/{safe_id}.md" if redact else str(expected_report)
     if redact:
         with _locked_vault(workdir) as current:
             fb_reason = current.redact(fb_reason, prepared=True)
+            if diagnostic:
+                diagnostic = current.redact(diagnostic, prepared=True)
 
     fb_md = "\n".join(
         [
@@ -4660,50 +4740,16 @@ def _emit_claude_fallback(
             "",
         ]
     )
-    fb_path.write_text(fb_md, encoding="utf-8")
-
-    state_path, state = _try_load_state(workdir)
-    if state is not None:
-        ts = now_iso()
-        if not review and state.get("lead_model") != fallback_model:
-            state.setdefault("model_switches", []).append(
-                {
-                    "from": state.get("lead_model"),
-                    "to": fallback_model,
-                    "reason": f"claude_cli_fallback_tier{fallback_tier}: {reason}",
-                    "switched_at": ts,
-                }
-            )
-            state["lead_model"] = fallback_model
-        subtasks = state.setdefault("subtasks", {})
-        entry = subtasks.get(task_id, {})
-        entry["status"] = "pending"
-        owner = "reviewer" if review else "architect"
-        entry["owner"] = f"{owner}-tier{fallback_tier} ({fallback_model})"
-        entry["fallback_from"] = DEFAULT_CLAUDE_CLI_ENGINE
-        entry["fallback_prompt_file"] = str(fb_path)
-        entry["summary"] = f"Claude Code CLI quota insufficient -> auto-fallback Tier {fallback_tier} ({fallback_model})"
-        entry["updated_at"] = ts
-        subtasks[task_id] = entry
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
-
-    out = {
-        **info,
-        "exit_code": EXIT_QUOTA_EXHAUSTED,
-        "fallback_engine": fallback_engine,
-        "quota_exhausted": True,
-        "task_id": task_id,
-        "fallback_tier": fallback_tier,
-        "fallback_model": fallback_model,
-        "fallback_prompt_file": str(fb_path),
-        "expected_report_path": str(expected_report),
-        "reason": reason,
-        "action": action,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return EXIT_QUOTA_EXHAUSTED
-
+    fb_path = run.report(fb_path, fb_md)
+    return run.finish(
+        EXIT_QUOTA_EXHAUSTED, status="fallback_pending", reason=reason, action=action,
+        quota=reason if reason == "quota_exhausted" else None, diagnostic=diagnostic,
+        child=child, session=session, report=report, add_dirs=add_dirs, cache_session=cache_session,
+        sandbox=sandbox, fallback_engine=fallback_engine, fallback_model=fallback_model,
+        quota_exhausted=reason in ("quota_exhausted", "cooldown_active"), fallback_tier=fallback_tier,
+        fallback_prompt_file=str(fb_path), expected_report_path=str(expected_report),
+        report_path=str(report) if report else None, session_id=session,
+    )
 
 def _saved_claude_add_dirs(state: dict, session_id: str, task_id: str) -> list[str]:
     """Prefer the session, falling back to the task for older checkpoints."""
@@ -5551,7 +5597,21 @@ def _brief_sources(ccg_dir, task_id=None, prompt_file=None, *, executing=False):
         parts = re.split(r"(?m)(?=^##[ \t]+)", source) if kind == "decisions" else [source]
         parts = [part.strip() for part in parts if part.strip()] or [""]
         stem = path.relative_to(ccg_dir).with_suffix("").as_posix()
-        result[target] = [(f"{stem}:{i}", kind, part) for i, part in enumerate(parts, 1)]
+        if kind != "decisions":
+            result[target] = [(f"{stem}:1", kind, parts[0])]
+            continue
+        headings = [part.partition("\n")[0] for part in parts]
+        counts = Counter(headings)
+        occurrences = Counter()
+        result[target] = []
+        for heading, part in zip(headings, parts):
+            key = f"decision-{_digest(heading)[:16]}"
+            if counts[heading] > 1:
+                key += f"-{_digest(part)[:12]}"
+                occurrences[key] += 1
+                if occurrences[key] > 1:
+                    key += f"-{occurrences[key]}"
+            result[target].append((key, kind, part))
     return result
 
 
@@ -5606,16 +5666,31 @@ def _english_briefs(vault, sources, operation, updates=None):
         existing = _read_brief(target)
         keys = {key for key, _, _ in parts}
         stale = sorted(set(existing) - keys)
-        if operation == "execute" and set(existing) != keys:
+        by_hash = {record[0]: record for key, record in existing.items()
+                   if key in stale and (key.startswith("decision-") or re.fullmatch(r"decisions:\d+", key))}
+        source_hashes = {key: _digest(original) for key, _, original in parts}
+        if operation == "execute" and (
+            any(existing[key][0] not in source_hashes.values() for key in stale)
+            or any(key not in existing and digest not in by_hash for key, digest in source_hashes.items())
+        ):
             raise RedactionError("missing_or_stale_english_brief")
         records, bodies = [], []
         for key, kind, original in parts:
             text = vault.redact(original)
-            entry = {"id": key, "kind": kind, "source_hash": _digest(original),
+            source_hash = source_hashes[key]
+            entry = {"id": key, "kind": kind, "source_hash": source_hash,
                      "redacted_text": text, "expected_standins": _counter(text)}
             saved = existing.get(key)
-            if updates is not None and key in updates:
-                saved = updates.pop(key)
+            if saved is None and kind == "decisions":
+                saved = by_hash.get(source_hash)
+            if updates is not None:
+                if key in updates:
+                    saved = updates.pop(key)
+                elif kind == "decisions":
+                    legacy_key = next((old for old, record in updates.items()
+                                       if re.fullmatch(r"decisions:\d+", old) and record[0] == source_hash), None)
+                    if legacy_key is not None:
+                        saved = updates.pop(legacy_key)
             try:
                 if not saved or saved[0] != entry["source_hash"]:
                     raise RedactionError("stale_source_hash")
@@ -5643,6 +5718,9 @@ def cmd_english(args):
     workdir = resolve_workdir(args.workdir)
     ccg_dir = ensure_ccg_dir(workdir)
     updates, inputs = _translations(args) if args.operation == "commit" else (None, {})
+    _, snapshot = _try_load_state(workdir)
+    decisions = ccg_dir / "decisions.md"
+    decision_source = decisions.read_bytes() if decisions.is_file() else None
     with _locked_vault(workdir) as vault:
         if inputs:
             vault.data.setdefault("prepared_inputs", {}).update(inputs)
@@ -5660,8 +5738,15 @@ def cmd_english(args):
                   "generation": vault.generation, "quoted_cjk_literals": quoted}
         if pruned:
             output["pruned"] = pruned
-    print(json.dumps(output, ensure_ascii=False, indent=2))
-    return 0
+    if ((snapshot or {}).get("english_sync_required") and decisions.with_suffix(".en.md") in writes
+            and decision_source is not None):
+        def mark_synced(state):
+            if not decisions.is_file() or decisions.read_bytes() != decision_source:
+                raise _NoStateWrite({"saved": False})
+            state["english_sync_required"] = False
+
+        output.update(_state_result(_update_workflow(workdir, snapshot, mark_synced)))
+    return _emit(output)
 
 
 def _has_active_standins(vault, text: str) -> bool:
@@ -5688,7 +5773,7 @@ _DISK_NOTE = ("Workspace files on disk are NOT redacted and keep original values
               "which may differ from the synthetic stand-ins in this prompt.")
 
 
-def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, mode):
+def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, mode, *, scoped_prompt):
     ccg_dir = workdir / ".ccg"
     prompt_file = Path(args.prompt_file).expanduser().resolve() if args.prompt_file else None
     with _locked_vault(workdir) as vault:
@@ -5699,6 +5784,7 @@ def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, m
             raise RedactionError("missing_resume_source")
         if not resume:
             vault.reserve(prompt, prepared=True)
+        vault.reserve(scoped_prompt(""), prepared=True)
         vault.finish_reservations()
         if args.resume_session and vault.data["sessions"].get(args.resume_session, 1) != vault.generation:
             raise RedactionError("vault_generation_changed", "START_NEW_CLAUDE_SESSION")
@@ -5707,7 +5793,7 @@ def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, m
             prompt = briefs.pop(resume)
         else:
             _quoted_literals(prompt)
-        sections = [prompt]
+        sections = [scoped_prompt(prompt)]
         for path, body in briefs.items():
             heading = "Workflow goal" if path.name == "goal.en.md" else "Confirmed User Decisions & BTW Constraints (MUST FOLLOW)"
             sections.append(f"## {heading}\n{body}")
@@ -5733,7 +5819,8 @@ def _redacted_prompt(args, workdir, prompt, harness, add_dirs, sandbox, paths, m
 
 def cmd_claude_exec(args: argparse.Namespace) -> int:
     """Run a scoped headless Claude Code CLI task (Lead Architect Tier 1) with exit-42 fallback."""
-    workdir = resolve_workdir(args.workdir)
+    run = _TaskRun(args)
+    workdir = run.workdir
     ccg_dir = ensure_ccg_dir(workdir)
 
     redact = (args.claude_policy or CLAUDE_ISOLATION_GUARD) == "redact"
@@ -5745,14 +5832,19 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         raise
 
     if not prompt or not prompt.strip():
-        print("Error: prompt cannot be empty.", file=sys.stderr)
-        return 2
+        raise RunnerError(2, "empty_prompt")
 
-    info = _harness_info(args, workdir)
+    if not redact:
+        prompt = run.scoped_prompt(prompt)
+    info = run.info
     raw_dirs = args.add_dir or []
     effective_sandbox = args.sandbox or "workspace-write"
+    if redact and (info["role"] or "").partition(".")[0] == "planning":
+        if args.sandbox == "workspace-write":
+            raise RunnerError(2, "redacted_planning_requires_read_only")
+        effective_sandbox = "read-only"
     if args.resume_session:
-        _, state = _try_load_state(workdir)
+        state = run.snapshot
         if state:
             saved_sandbox = state.get("claude_session_sandboxes", {}).get(args.resume_session)
             if args.sandbox is None and saved_sandbox == "read-only":
@@ -5770,33 +5862,21 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             prompt=prompt,
             triggers=triggers,
             recommended_model=args.carbon_model,
+            snapshot=run.snapshot,
         )
 
     if args.isolate_claude or args.claude_policy == "isolate":
         return isolation_block(["flag:--isolate-claude"])
 
     if effective_sandbox == "read-only" and args.permission_mode not in (None, "plan"):
-        print(json.dumps({
-            **info,
-            "exit_code": 2,
-            "error": "conflicting_readonly_permission_mode",
-            "sandbox": effective_sandbox,
-            "permission_mode": args.permission_mode,
-        }, ensure_ascii=False, indent=2))
-        return 2
+        raise RunnerError(2, "conflicting_readonly_permission_mode", sandbox=effective_sandbox,
+                          permission_mode=args.permission_mode)
 
     def argument_block(reason: str, triggers: list[str]) -> int:
-        # Invalid arguments only block this invocation. Do not lock or reroute the workflow.
-        print(json.dumps({
-            **info,
-            "exit_code": EXIT_CN_POLICY_GEMINI_ONLY,
-            "claude_isolation_blocked": True,
-            "blocked_engine": "claude-cli",
-            "reason": reason,
-            "triggers": triggers,
-            "action": "CORRECT_ARGUMENTS_AND_RETRY",
-        }, ensure_ascii=False, indent=2))
-        return EXIT_CN_POLICY_GEMINI_ONLY
+        return _emit(_result(
+            EXIT_CN_POLICY_GEMINI_ONLY, **info, claude_isolation_blocked=True, blocked_engine="claude-cli",
+            reason=reason, triggers=triggers, action="CORRECT_ARGUMENTS_AND_RETRY",
+        ), EXIT_CN_POLICY_GEMINI_ONLY)
 
     # Consultation restrictions also apply to directories restored on resume.
     if args.sanitized_consult:
@@ -5819,7 +5899,7 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         return argument_block(str(exc), [str(exc)])
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        return 2
+        raise RunnerError(2, "invalid_add_dir", diagnostic=str(exc)) from None
     cli_dirs = list(sandbox["refs"].values())
     mapped = sandbox["mode"] == "mapped"
     writable_refs = not mapped and effective_sandbox == "workspace-write"
@@ -5846,6 +5926,7 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
     if redact:
         vault, effective_prompt, info["redaction"] = _redacted_prompt(
             args, workdir, prompt, info["harness"], add_dirs, sandbox, replacements, effective_sandbox,
+            scoped_prompt=run.scoped_prompt,
         )
         prompt = effective_prompt.rsplit("\n\n" + _STANDIN_NOTE, 1)[0]
 
@@ -5858,8 +5939,9 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
     else:
         fb_tier, fb_model, fb_engine, fb_action = 2, "host", "host", "FALLBACK_TO_HOST"
 
-    def fallback(reason: str) -> int:
+    def fallback(reason: str, **details) -> int:
         return _emit_claude_fallback(
+            run=run,
             info=info,
             workdir=workdir,
             ccg_dir=ccg_dir,
@@ -5872,14 +5954,15 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             fallback_engine=fb_engine,
             reason=reason,
             redact=bool(vault),
+            **details,
         )
 
     if args.simulate_quota_error or _env_bool("CCG_SIMULATE_CLAUDE_QUOTA"):
-        return fallback("simulated_claude_quota_exhausted")
+        return fallback("quota_exhausted", diagnostic="simulated_claude_quota_exhausted")
 
-    cooldown = _check_claude_cooldown(workdir, args.retry_claude)
+    cooldown = _cooldown(run.snapshot, "claude", args.retry_claude)
     if cooldown is not None:
-        return fallback(f"cooldown_active: {cooldown.get('reason')}")
+        return fallback("cooldown_active", diagnostic=cooldown.get("diagnostic") or cooldown.get("reason"))
 
     env, active_proxy = build_codex_env()
     env["CCG_HARNESS"] = "claude-code"
@@ -5897,7 +5980,7 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
     try:
         claude_bin, claude_ver = find_claude_binary(workdir, probe_env=env if vault else None)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        return fallback(str(exc))
+        return fallback("binary_missing", diagnostic=str(exc))
 
     if mapped and readonly:
         env[config["ro_env"]] = "1"
@@ -5938,26 +6021,30 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         getattr(args, "stall_timeout", DEFAULT_CLAUDE_STALL_TIMEOUT_SECONDS)
     )
     heartbeat_sec = max(0, int(getattr(args, "heartbeat_interval", DEFAULT_CLAUDE_HEARTBEAT_SECONDS)))
-    proc_rc, proc_stdout, proc_stderr, parsed, _timed_out = _run_claude_streaming(
-        cmd=cmd,
-        workdir=workdir,
-        env=env,
-        prompt_text=effective_prompt,
-        timeout_sec=_effective_timeout(args.timeout),
-        stall_timeout_sec=stall_timeout_sec,
-        heartbeat_sec=heartbeat_sec,
-    )
-
-    failed = proc_rc != 0 or parsed["is_error"]
-
-    if not failed:
-        _record_claude_quota_state(workdir, False, "claude_exec_succeeded", fb_model)
-    else:
-        quota_reason = _detect_claude_quota_error(
-            proc_stdout, proc_stderr, parsed, simulate=False
+    run.begin(write=not readonly)
+    try:
+        proc_rc, _, proc_stderr, parsed, timed_out = _run_claude_streaming(
+            cmd=cmd, workdir=workdir, env=env, prompt_text=effective_prompt,
+            timeout_sec=_effective_timeout(args.timeout), stall_timeout_sec=stall_timeout_sec,
+            heartbeat_sec=heartbeat_sec,
         )
-        if quota_reason is not None:
-            return fallback(quota_reason)
+    except OSError as exc:
+        return fallback("binary_missing", diagnostic=str(exc))
+    run.started = True
+    info["reported_model"] = parsed["reported_model"]
+    effective_exit, status, reason = _model_outcome(
+        proc_rc, parsed["result"], completed=parsed["completed"], failed=parsed["is_error"],
+        timed_out=timed_out or bool(parsed.get("stalled")),
+    )
+    diagnosis, quota = _diagnostic_outcome(
+        effective_exit, "\n".join([*parsed["errors"], proc_stderr]), timed_out or bool(parsed.get("stalled")),
+    )
+    if diagnosis:
+        reason = diagnosis
+    if quota:
+        effective_exit = EXIT_QUOTA_EXHAUSTED
+    if parsed["errors"] and effective_exit == 0:
+        info.setdefault("warnings", []).extend(parsed["errors"])
 
     session_id = parsed["session_id"] or args.resume_session
     agent_msg = parsed["result"]
@@ -5971,7 +6058,6 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
         info["redaction"]["unresolved"] = sorted(vault.unresolved)
     safe_id = sanitize_id(args.task_id)
     report_path = ccg_dir / "tasks" / f"{safe_id}.md"
-    effective_exit = proc_rc if proc_rc != 0 else (1 if parsed["is_error"] else 0)
     sandbox["init_tools"] = parsed.get("init_tools")
     proxy_label = "managed-by-sandbox-wrapper" if mapped else (active_proxy or "inherited")
 
@@ -5989,15 +6075,14 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             f"- **Proxy**: `{proxy_label}`",
             f"- **Session ID**: `{session_id or 'none'}`",
             f"- **Exit Code**: `{effective_exit}`",
+            f"- **Child Exit Code**: `{proc_rc}`",
             f"- **Cost USD**: `{parsed['total_cost_usd']}`",
             f"- **Usage**: `{json.dumps(parsed['usage'], ensure_ascii=False)}`",
             f"- **Stream Watchdog Env**: `{json.dumps(claude_stream_env, ensure_ascii=False)}`",
             f"- **Stream Metrics**: `{json.dumps(parsed.get('stream_metrics'), ensure_ascii=False)}`",
             "",
             "## Prompt",
-            "```text",
-            prompt.strip(),
-            "```",
+            _markdown_code(prompt),
             "",
             "## Agent Response",
             agent_msg or "(empty response)",
@@ -6009,55 +6094,26 @@ def cmd_claude_exec(args: argparse.Namespace) -> int:
             ),
         ]
     )
-    report_path.write_text(report_md, encoding="utf-8")
-
-    _update_state_after_claude(
-        workdir=workdir,
-        task_id=args.task_id,
-        exit_code=effective_exit,
-        session_id=session_id,
-        report_path=report_path,
-        summary_text=agent_msg,
-        add_dirs=cli_dirs,
-        effective_sandbox=effective_sandbox,
+    report_path = run.report(report_path, report_md)
+    if quota:
+        return fallback(
+            "quota_exhausted", diagnostic=quota, child=proc_rc, session=session_id,
+            report=report_path, add_dirs=cli_dirs, cache_session=not args.ephemeral,
+        )
+    return run.finish(
+        effective_exit, child=proc_rc, status=status, reason=reason, text=agent_msg,
+        action="CHECK_MODEL_OR_EFFORT" if diagnosis == "invalid_model_or_effort" else None,
+        report=report_path, session=session_id, cache_session=not args.ephemeral,
+        sandbox=effective_sandbox, add_dirs=cli_dirs,
+        quota="ok" if effective_exit in (0, EXIT_NEEDS_USER_DECISION) else None,
+        session_id=session_id, report_path=str(report_path),
+        total_cost_usd=parsed["total_cost_usd"], usage=parsed["usage"], is_error=parsed["is_error"],
+        stalled=bool(parsed.get("stalled")), claude_sandbox=sandbox,
+        stream_metrics=parsed.get("stream_metrics"), agent_message=agent_msg,
     )
 
-    if effective_exit == 0:
-        dec_exit, btw_notes = _handle_cli_btw_and_decision(
-            info=info,
-            workdir=workdir,
-            ccg_dir=ccg_dir,
-            source="claude-cli",
-            task_id=args.task_id,
-            text=agent_msg,
-            report_path=report_path,
-            session_id=session_id,
-        )
-        if dec_exit is not None:
-            return dec_exit
-    else:
-        btw_notes = []
-
-    out = {
-        **info,
-        "exit_code": effective_exit,
-        "task_id": args.task_id,
-        "session_id": session_id,
-        "report_path": str(report_path),
-        "total_cost_usd": parsed["total_cost_usd"],
-        "usage": parsed["usage"],
-        "is_error": parsed["is_error"],
-        "stalled": bool(parsed.get("stalled")),
-        "claude_sandbox": sandbox,
-        "stream_metrics": parsed.get("stream_metrics"),
-        "btw_notes": btw_notes,
-        "agent_message": agent_msg,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return effective_exit
-
-
 def _emit_neon_exec_fallback(
+    run: _TaskRun,
     workdir: Path,
     ccg_dir: Path,
     task_id: str,
@@ -6066,7 +6122,7 @@ def _emit_neon_exec_fallback(
     neon_model: str,
     info: dict,
     reason: str,
-    record_quota_exhausted: bool = False,
+    *, diagnostic=None, child=None, thread=None, report=None,
 ) -> int:
     """Write the Codex exec fallback bundle and return exit code 42."""
     if info["harness"] == "antigravity":
@@ -6076,8 +6132,6 @@ def _emit_neon_exec_fallback(
         fallback_engine, fallback_model = _gemini_or_host(workdir)
         label = fallback_engine
         action = "FALLBACK_TO_GEMINI_API" if fallback_engine == "gemini-api" else "FALLBACK_TO_HOST"
-    if record_quota_exhausted:
-        _record_codex_quota_state(workdir, True, reason, fallback_model)
     safe_id = sanitize_id(task_id)
     fb_path = ccg_dir / "tasks" / f"{safe_id}_neon_fallback_prompt.md"
     expected_report = ccg_dir / "tasks" / f"{safe_id}.md"
@@ -6113,229 +6167,141 @@ def _emit_neon_exec_fallback(
             "",
             "## Original Task Prompt",
         ]
-    fb_path.write_text("\n".join([*lines, prompt.strip(), ""]), encoding="utf-8")
+    fb_path = run.report(fb_path, "\n".join([*lines, prompt.strip(), ""]))
+    return run.finish(
+        EXIT_QUOTA_EXHAUSTED, status="fallback_pending", reason=reason, action=action,
+        quota=reason if reason == "quota_exhausted" else None, diagnostic=diagnostic,
+        child=child, thread=thread, report=report, cache_session=not run.args.ephemeral,
+        fallback_engine=fallback_engine, fallback_model=fallback_model,
+        quota_exhausted=reason in ("quota_exhausted", "cooldown_active"),
+        fallback_prompt_file=str(fb_path), expected_report_path=str(expected_report),
+        report_path=str(report) if report else None, thread_id=thread,
+    )
 
-    state_path, state = _try_load_state(workdir)
-    if state is not None:
-        ts = now_iso()
-        subtasks = state.setdefault("subtasks", {})
-        entry = subtasks.get(task_id, {})
-        entry["status"] = "pending"
-        entry["owner"] = f"{label.lower()} ({fallback_model})"
-        entry["fallback_from"] = "codex"
-        entry["fallback_prompt_file"] = str(fb_path)
-        entry["summary"] = f"Codex unavailable ({reason}) -> auto-fallback to {fallback_model}"
-        entry["updated_at"] = ts
-        subtasks[task_id] = entry
-        state["updated_at"] = ts
-        atomic_write_json(state_path, state)
+def _codex_options(args):
+    return ["--ignore-user-config", "-m", args.model,
+            "-c", f"model_reasoning_effort={json.dumps(args.effort)}",
+            "-c", f"service_tier={json.dumps(args.service_tier)}"]
 
-    out = {
-        **info,
-        "exit_code": EXIT_QUOTA_EXHAUSTED,
-        "fallback_engine": fallback_engine,
-        "quota_exhausted": record_quota_exhausted or reason.startswith("cooldown_active:"),
-        "task_id": task_id,
-        "fallback_model": fallback_model,
-        "fallback_prompt_file": str(fb_path),
-        "expected_report_path": str(expected_report),
-        "reason": reason,
-        "action": action,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return EXIT_QUOTA_EXHAUSTED
+
+def _prepare_codex(run, fallback):
+    args = run.args
+    if args.simulate_quota_error or _env_bool("CCG_SIMULATE_CODEX_QUOTA"):
+        return None, fallback("quota_exhausted", diagnostic="simulated_codex_quota_exhausted")
+    if not _codex_auth_source():
+        return None, fallback("policy_blocked", diagnostic="codex_not_logged_in")
+    account = check_codex_personal_account()
+    if not account["ok"]:
+        return None, fallback("policy_blocked", diagnostic=f"codex_personal_account_guard: {account['reason']}")
+    if _cooldown(run.snapshot, "codex", args.retry_codex):
+        return None, fallback("cooldown_active")
+    try:
+        binary = find_codex_binary(run.workdir)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return None, fallback("binary_missing", diagnostic=str(exc))
+    return binary, None
+
+
+def _codex_outcome(run, proc, timed_out, parsed):
+    code, status, reason = _model_outcome(
+        proc.returncode, parsed["agent_message"], completed=parsed["completed"],
+        failed=parsed["failed"], timed_out=timed_out,
+    )
+    diagnostics = "\n".join([*parsed["errors"], proc.stderr])
+    diagnosis, quota = _diagnostic_outcome(code, diagnostics, timed_out)
+    if timed_out and proc.stdout.strip():
+        diagnostics += "\n\nCaptured stdout before timeout:\n" + proc.stdout.strip()
+    if quota:
+        code, status = EXIT_QUOTA_EXHAUSTED, "fallback_pending"
+    if code in (0, EXIT_NEEDS_USER_DECISION) and parsed["errors"]:
+        run.info.setdefault("warnings", []).extend(parsed["errors"])
+    run.info["reported_model"] = parsed["reported_model"]
+    return code, status, diagnosis or reason, quota, diagnostics
+
+
+def _model_report(title, run, code, proc, body, diagnostics, **metadata):
+    return "\n".join([
+        f"# {title}", "", f"- **Timestamp**: {now_iso()}", f"- **Workdir**: `{run.workdir}`",
+        f"- **Exit Code**: `{code}`", f"- **Child Exit Code**: `{proc.returncode}`",
+        *(f"- **{key}**: `{value}`" for key, value in metadata.items()),
+        "", body, "",
+        *(["## Errors / Stderr", "```text", diagnostics.strip(), "```", ""] if diagnostics.strip() else []),
+    ])
 
 
 def cmd_codex_exec(args: argparse.Namespace) -> int:
-    workdir = resolve_workdir(args.workdir)
+    run = _TaskRun(args)
+    workdir = run.workdir
     ccg_dir = ensure_ccg_dir(workdir)
-
-    if args.prompt_file:
-        prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
-    else:
-        prompt = args.prompt
-
+    prompt = Path(args.prompt_file).expanduser().read_text(encoding="utf-8") if args.prompt_file else args.prompt
     if not prompt or not prompt.strip():
-        print("Error: prompt cannot be empty.", file=sys.stderr)
-        return 2
+        raise RunnerError(2, "empty_prompt")
+    prompt = run.scoped_prompt(prompt)
 
-    info = _harness_info(args, workdir)
-
-    def fallback(reason: str, *, quota_exhausted: bool = False) -> int:
+    def fallback(reason, **details):
         return _emit_neon_exec_fallback(
-            info=info,
-            workdir=workdir,
-            ccg_dir=ccg_dir,
-            task_id=args.task_id,
-            sandbox=args.sandbox,
-            prompt=prompt,
-            neon_model=args.neon_model,
-            reason=reason,
-            record_quota_exhausted=quota_exhausted,
+            run, workdir, ccg_dir, args.task_id, args.sandbox, prompt, args.neon_model, run.info, reason,
+            **details,
         )
 
-    if args.simulate_quota_error or _env_bool("CCG_SIMULATE_CODEX_QUOTA"):
-        return fallback("simulated_codex_quota_exhausted", quota_exhausted=True)
-
-    if not _codex_auth_source():
-        return fallback("codex_not_logged_in")
-    codex_account = check_codex_personal_account()
-    if not codex_account["ok"]:
-        return fallback(f"codex_personal_account_guard: {codex_account['reason']}")
-
-    cooldown = _check_codex_cooldown(workdir, args.retry_codex)
-    if cooldown is not None:
-        return fallback(f"cooldown_active: {cooldown.get('reason')}")
-
-    try:
-        codex_bin, codex_ver = find_codex_binary(workdir)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        return fallback(f"codex_unavailable ({exc})")
-    env, active_proxy = build_codex_env()
+    binary, early = _prepare_codex(run, fallback)
+    if early is not None:
+        return early
+    codex_bin, codex_ver = binary
+    env, proxy = build_codex_env()
     env["CCG_HARNESS"] = "codex"
-    model = args.model or detect_default_codex_model()
-    git_flags = _git_flag(workdir)
-
+    cmd = [codex_bin, "exec"]
+    sandbox = args.sandbox
     if args.resume_session:
-        # `codex exec resume` does not accept -s or -C; rely on subprocess cwd=workdir.
-        cmd = [
-            codex_bin,
-            "exec",
-            "resume",
-            "--ignore-user-config",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{args.effort}"',
-            "-c",
-            f'service_tier="{args.service_tier}"',
-            "--json",
-        ]
-        if args.ephemeral:
-            cmd.append("--ephemeral")
-        cmd.extend(git_flags)
-        cmd.extend([args.resume_session, "-"])
-    else:
-        cmd = [
-            codex_bin,
-            "exec",
-            "--ignore-user-config",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{args.effort}"',
-            "-c",
-            f'service_tier="{args.service_tier}"',
-            "-s",
-            args.sandbox,
-            "--json",
-        ]
-        if args.ephemeral:
-            cmd.append("--ephemeral")
-        cmd.extend(git_flags)
-        cmd.append("-")
-
-    effective_prompt = _inject_ccg_protocol_and_decisions(
-        prompt, ccg_dir, is_resume=bool(args.resume_session), harness=info["harness"]
+        cmd.append("resume")
+        sandbox = "inherited session settings (unverified)"
+        run.info.setdefault("warnings", []).append(
+            f"Codex resumes the existing session. The requested {args.sandbox} sandbox cannot be verified."
+        )
+    cmd.extend(_codex_options(args))
+    if not args.resume_session:
+        cmd.extend(["-s", args.sandbox])
+    cmd.extend(["--json", *_git_flag(workdir)])
+    if args.ephemeral:
+        cmd.append("--ephemeral")
+    if args.resume_session:
+        cmd.append(args.resume_session)
+    cmd.append("-")
+    effective = _inject_ccg_protocol_and_decisions(
+        prompt, ccg_dir, is_resume=bool(args.resume_session), harness=run.info["harness"],
     )
-    proc = subprocess.run(
-        cmd,
-        cwd=str(workdir),
-        env=env,
-        input=effective_prompt,
-        capture_output=True,
-        text=True,
-        timeout=_effective_timeout(args.timeout),
-        check=False,
-    )
-
+    run.begin(write=args.sandbox == "workspace-write" or bool(args.resume_session))
+    try:
+        proc, timed_out = _capture_model(cmd, workdir, env, args.timeout, effective)
+    except OSError:
+        return fallback("binary_missing")
+    run.started = True
     parsed = _parse_codex_jsonl(proc.stdout)
-
-    if proc.returncode == 0:
-        _record_codex_quota_state(workdir, False, "codex_exec_succeeded", args.neon_model)
-    else:
-        quota_reason = _detect_codex_quota_error(
-            proc.stdout, proc.stderr, parsed["errors"], simulate=False
-        )
-        if quota_reason is not None:
-            return fallback(quota_reason, quota_exhausted=True)
-
-    thread_id = parsed["thread_id"] or args.resume_session
-    agent_msg = parsed["agent_message"]
-    safe_id = sanitize_id(args.task_id)
-    report_path = ccg_dir / "tasks" / f"{safe_id}.md"
-
-    report_md = "\n".join(
-        [
-            f"# Codex Task Report: `{args.task_id}`",
-            "",
-            f"- **Timestamp**: {now_iso()}",
-            f"- **Workdir**: `{workdir}`",
-            f"- **Codex Binary**: `{codex_bin}` ({codex_ver})",
-            f"- **Model**: `{model}` | **Effort**: `{args.effort}` | **Service Tier**: `{args.service_tier}` | **Sandbox**: `{args.sandbox}`",
-            f"- **Proxy**: `{active_proxy or 'inherited'}`",
-            f"- **Thread ID**: `{thread_id or 'none'}`",
-            f"- **Exit Code**: `{proc.returncode}`",
-            f"- **Usage**: `{json.dumps(parsed['usage'], ensure_ascii=False)}`",
-            "",
-            "## Prompt",
-            "```text",
-            prompt.strip(),
-            "```",
-            "",
-            "## Agent Response",
-            agent_msg or "(empty response)",
-            "",
-            *(
-                ["## Errors / Stderr", "```text", "\n".join(parsed["errors"]), proc.stderr.strip(), "```"]
-                if (parsed["errors"] or proc.returncode != 0)
-                else []
-            ),
-        ]
+    code, status, reason, quota, diagnostics = _codex_outcome(run, proc, timed_out, parsed)
+    thread = parsed["thread_id"] or args.resume_session
+    text = parsed["agent_message"]
+    path = ccg_dir / "tasks" / f"{run.safe_id}.md"
+    report = _model_report(
+        f"Codex Task Report: `{args.task_id}`", run, code, proc,
+        f"## Prompt\n\n{_markdown_code(prompt)}\n\n## Agent Response\n\n{text}",
+        diagnostics, Model=args.model, Effort=args.effort, Sandbox=sandbox,
+        **{"Service Tier": args.service_tier, "Codex Binary": f"{codex_bin} ({codex_ver})",
+           "Thread ID": thread, "Proxy": proxy or "inherited"},
     )
-    report_path.write_text(report_md, encoding="utf-8")
-
-    _update_state_after_codex(
-        workdir=workdir,
-        task_id=args.task_id,
-        exit_code=proc.returncode,
-        thread_id=thread_id,
-        report_path=report_path,
-        summary_text=agent_msg,
+    path = run.report(path, report)
+    if quota:
+        return fallback("quota_exhausted", diagnostic=quota, child=proc.returncode, thread=thread, report=path)
+    return run.finish(
+        code, child=proc.returncode, status=status, reason=reason, text=text, report=path, thread=thread,
+        action="CHECK_MODEL_OR_EFFORT" if reason == "invalid_model_or_effort" else None,
+        cache_session=not args.ephemeral, quota="ok" if code in (0, EXIT_NEEDS_USER_DECISION) else None,
+        thread_id=thread, report_path=str(path), usage=parsed["usage"], errors=parsed["errors"],
+        agent_message=text, sandbox=sandbox,
     )
-
-    if proc.returncode == 0:
-        dec_exit, btw_notes = _handle_cli_btw_and_decision(
-            info=info,
-            workdir=workdir,
-            ccg_dir=ccg_dir,
-            source="codex-cli",
-            task_id=args.task_id,
-            text=agent_msg,
-            report_path=report_path,
-            thread_id=thread_id,
-        )
-        if dec_exit is not None:
-            return dec_exit
-    else:
-        btw_notes = []
-
-    out = {
-        **info,
-        "exit_code": proc.returncode,
-        "task_id": args.task_id,
-        "thread_id": thread_id,
-        "report_path": str(report_path),
-        "usage": parsed["usage"],
-        "errors": parsed["errors"],
-        "btw_notes": btw_notes,
-        "agent_message": agent_msg,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return proc.returncode
 
 
 def _emit_neon_review_fallback(
+    run: _TaskRun,
     workdir: Path,
     ccg_dir: Path,
     mode: str,
@@ -6344,7 +6310,7 @@ def _emit_neon_review_fallback(
     neon_model: str,
     info: dict,
     reason: str,
-    record_quota_exhausted: bool = False,
+    *, diagnostic=None, child=None, thread=None, report=None, files=None,
 ) -> int:
     """Write the Codex review fallback bundle and return exit code 42."""
     if info["harness"] == "antigravity":
@@ -6356,9 +6322,7 @@ def _emit_neon_review_fallback(
         )
         label = fallback_engine
         action = "FALLBACK_TO_GEMINI_API" if fallback_engine == "gemini-api" else "FALLBACK_TO_HOST"
-    if record_quota_exhausted:
-        _record_codex_quota_state(workdir, True, reason, fallback_model)
-    fb_review_path = ccg_dir / "reviews" / "neon_fallback_review_prompt.md"
+    fb_review_path = ccg_dir / "reviews" / f"neon_fallback_review_{now_slug()}-{run.attempt_id}.md"
     latest_path = ccg_dir / "reviews" / "latest.md"
     plan_path = ccg_dir / "plan.md"
 
@@ -6377,371 +6341,307 @@ def _emit_neon_review_fallback(
         f"- **Target Reviewer Model**: `{fallback_model}`",
         f"- **Fallback Reason**: `{reason}`",
         f"- **Plan File**: `{plan_path}`",
-        f"- **Write Final Review Report To**: `{latest_path}`",
+        "- **Promotion**: Use checkpoint --promote-review with the validated review report.",
         "",
         f"## Review Instructions for {label} Reviewer",
         f"1. Read-only audit: do NOT edit source code. Inspect changes via {git_cmd_hint}.",
         f"2. Cross-check implementation against `{plan_path}` (API contracts, edge cases, security, concurrency/error handling, missing tests).",
         "3. Format findings by severity: **Critical / Major / Minor / Verdict (APPROVE or REQUEST_CHANGES)** with exact `file:line` references.",
-        f"4. Write the full Markdown review report to `{latest_path}` and summarize findings on the board.",
+        "4. Save the full Markdown review report to its own file with a `- **Exit Code**: 0` header on success.",
     ]
     if custom_prompt and custom_prompt.strip():
         lines.extend(["", "## Additional Review Focus", custom_prompt.strip()])
     lines.append("")
 
-    fb_review_path.write_text("\n".join(lines), encoding="utf-8")
+    fb_review_path = run.report(fb_review_path, "\n".join(lines))
+    return run.finish(
+        EXIT_QUOTA_EXHAUSTED, status="fallback_pending", reason=reason, action=action,
+        quota=reason if reason == "quota_exhausted" else None, diagnostic=diagnostic,
+        child=child, thread=thread, report=report, fallback_engine=fallback_engine, fallback_model=fallback_model,
+        mode=mode, quota_exhausted=reason in ("quota_exhausted", "cooldown_active"),
+        fallback_prompt_file=str(fb_review_path), expected_latest_path=str(latest_path),
+        review_path=str(report) if report else None, thread_id=thread, files_in_scope=files or [],
+    )
 
-    out = {
-        **info,
-        "exit_code": EXIT_QUOTA_EXHAUSTED,
-        "fallback_engine": fallback_engine,
-        "quota_exhausted": record_quota_exhausted or reason.startswith("cooldown_active:"),
-        "mode": mode,
-        "fallback_model": fallback_model,
-        "fallback_prompt_file": str(fb_review_path),
-        "expected_latest_path": str(latest_path),
-        "reason": reason,
-        "action": action,
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return EXIT_QUOTA_EXHAUSTED
+_REVIEW_FENCE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)")
+
+
+def _markdown_code(text):
+    width = max((len(match[0]) + 1 for match in re.finditer(r"`{3,}", text)), default=3)
+    fence = "`" * width
+    return f"{fence}text\n{text.strip()}\n{fence}"
+
+
+def _mask_review_fences(text):
+    """Blank fenced code while preserving heading offsets into the Markdown."""
+    chunks = []
+    opening = None
+    end = 0
+    for match in _REVIEW_FENCE.finditer(text):
+        marker, tail = match.groups()
+        if opening is None:
+            if marker[0] == "~" or "`" not in tail:
+                opening = match
+        elif marker[0] == opening[1][0] and len(marker) >= len(opening[1]) and not tail.strip():
+            chunks.extend((text[end:opening.start()], re.sub(r"[^\r\n]", " ", text[opening.start():match.end()])))
+            end = match.end()
+            opening = None
+    if opening is None:
+        chunks.append(text[end:])
+    else:
+        chunks.extend((text[end:opening.start()], re.sub(r"[^\r\n]", " ", text[opening.start():])))
+    return "".join(chunks)
+
+
+def _review_verdict(text):
+    labels = re.findall(
+        r"(?im)^[>#*_` \t-]*(?:verdict|结论)[*_\x60 \t]*[：:]?[*_\x60 \t]*"
+        r"(?:\r?\n[*_\x60 \t]*)?(request[ _-]changes|pass_with_minor|approve|pass|block|unknown)\b",
+        _mask_review_fences(text),
+    )
+    values = {"approve": "approve", "pass": "approve", "pass_with_minor": "approve",
+              "block": "request_changes", "request_changes": "request_changes", "unknown": "unknown"}
+    votes = {values[label.lower().replace(" ", "_").replace("-", "_")] for label in labels}
+    return votes.pop() if len(votes) == 1 else "unknown"
+
+
+def _validated_review_file(workdir, filename):
+    path = Path(filename).expanduser()
+    if not path.is_absolute():
+        path = workdir / path
+    if not path.is_file() or path.is_symlink():
+        raise RunnerError(2, "invalid_review_file")
+    text = path.read_text(encoding="utf-8")
+    prose = _mask_review_fences(text)
+    header, response = prose, text
+    prompt_start = prose.find("\n## Prompt\n")
+    response_start = prose.find("\n## Agent Response\n", max(0, prompt_start))
+    findings_start = prose.find("\n## Review Findings\n")
+    if prompt_start >= 0:
+        if response_start <= prompt_start:
+            raise RunnerError(2, "invalid_review_file")
+        header = prose[:prompt_start]
+        response_start += len("\n## Agent Response\n")
+    elif findings_start >= 0:
+        header = prose[:findings_start]
+        response_start = findings_start + len("\n## Review Findings\n")
+    else:
+        response_start = 0
+    response_end = prose.find("\n## Errors / Stderr\n", max(0, response_start - 1))
+    end_idx = response_end if response_end >= 0 else None
+    response = text[response_start:end_idx]
+    response_prose = prose[response_start:end_idx]
+    exits = re.findall(r"(?im)^- \*\*Exit Code\*\*:[ \t]*`?(-?\d+)`?[ \t]*$", header)
+    if exits != ["0"] or _review_verdict(response) == "unknown" or DECISION_BLOCK_RE.search(response_prose):
+        raise RunnerError(2, "invalid_review_file")
+    return text
+
+
+def _review_git(workdir, *args):
+    try:
+        proc = _git(workdir, *args)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RunnerError(2, "review_git_failed", diagnostic=str(exc)) from None
+    if proc.returncode:
+        raise RunnerError(2, "invalid_review_target", diagnostic=proc.stderr.strip())
+    return proc.stdout
+
+
+def _review_scope(workdir, mode, target):
+    if mode == "prompt-only":
+        return [], [], False
+    if mode in ("base", "commit") and not target:
+        raise RunnerError(2, "review_target_required")
+    _review_git(workdir, "rev-parse", "--show-toplevel")
+    diff = ["diff", "--relative", "--no-ext-diff", "--no-textconv", "--no-renames"]
+    unborn = False
+    if mode in ("base", "commit"):
+        ref = _review_git(workdir, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").strip()
+        if mode == "base":
+            _review_git(workdir, "merge-base", ref, "HEAD")
+            diff.append(f"{ref}...HEAD")
+        else:
+            diff = ["show", "--format=", "--relative", "--no-ext-diff", "--no-textconv", "--no-renames", ref]
+    elif mode == "staged":
+        diff.append("--cached")
+    else:
+        try:
+            _review_git(workdir, "rev-parse", "--verify", "HEAD^{commit}")
+        except RunnerError as exc:
+            if exc.reason != "invalid_review_target":
+                raise
+            branch = _review_git(workdir, "symbolic-ref", "-q", "HEAD").strip()
+            if _git(workdir, "show-ref", "--verify", "--quiet", branch).returncode != 1:
+                raise
+            unborn = True
+        diff.append("--cached" if unborn else "HEAD")
+    names = _review_git(workdir, *diff, "--name-only", "-z", "--", ".").split("\0")
+    return diff, [name for name in names if name and ".ccg" not in Path(name).parts], unborn
 
 
 def cmd_codex_review(args: argparse.Namespace) -> int:
-    workdir = resolve_workdir(args.workdir)
+    run = _TaskRun(args, task_id=f"review_{args.mode}")
+    workdir = run.workdir
+    _, files, unborn = _review_scope(workdir, args.mode, args.target)
     ccg_dir = ensure_ccg_dir(workdir)
-    in_git = get_git_dir(workdir) is not None
-
-    if args.mode in ("uncommitted", "base", "commit") and not in_git:
-        print(
-            f"Error: --mode {args.mode} requires a Git repository at {workdir}. "
-            f"Use '--mode prompt-only' for non-Git directories.",
-            file=sys.stderr,
-        )
-        return 2
-    if args.mode in ("base", "commit") and not args.target:
-        print(f"Error: --mode {args.mode} requires --target <branch_or_sha>.", file=sys.stderr)
-        return 2
-
-    info = _harness_info(args, workdir)
-
-    def fallback(reason: str, *, quota_exhausted: bool = False) -> int:
-        return _emit_neon_review_fallback(
-            info=info,
-            workdir=workdir,
-            ccg_dir=ccg_dir,
-            mode=args.mode,
-            target=args.target,
-            custom_prompt=args.prompt,
-            neon_model=args.neon_model,
-            reason=reason,
-            record_quota_exhausted=quota_exhausted,
-        )
-
-    if args.simulate_quota_error or _env_bool("CCG_SIMULATE_CODEX_QUOTA"):
-        return fallback("simulated_codex_quota_exhausted", quota_exhausted=True)
-
-    if not _codex_auth_source():
-        return fallback("codex_not_logged_in")
-    codex_account = check_codex_personal_account()
-    if not codex_account["ok"]:
-        return fallback(f"codex_personal_account_guard: {codex_account['reason']}")
-
-    cooldown = _check_codex_cooldown(workdir, args.retry_codex)
-    if cooldown is not None:
-        return fallback(f"cooldown_active: {cooldown.get('reason')}")
-
-    try:
-        codex_bin, codex_ver = find_codex_binary(workdir)
-    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-        return fallback(f"codex_unavailable ({exc})")
-    env, active_proxy = build_codex_env()
-    env["CCG_HARNESS"] = "codex"
-    model = args.model or detect_default_codex_model()
-
-    ts_slug = now_slug()
-    review_path = ccg_dir / "reviews" / f"codex_review_{ts_slug}.md"
-    latest_path = ccg_dir / "reviews" / "latest.md"
-
-    used_native_review = False
-    review_text = ""
-    raw_stdout = ""
-    raw_stderr = ""
-    errors: list[str] = []
-    usage = None
-    thread_id = None
-    exit_code = 1
-
-    # Native `codex exec review` works cleanly without custom positional prompt alongside scope flags.
-    if args.mode != "prompt-only" and not args.prompt:
-        used_native_review = True
-        with tempfile.NamedTemporaryFile(
-            prefix="ccg_review_", suffix=".txt", dir=str(ccg_dir / "reviews"), delete=False
-        ) as tf:
-            tmp_out = Path(tf.name)
-        try:
-            cmd = [
-                codex_bin,
-                "exec",
-                "review",
-                "--ignore-user-config",
-                "-m",
-                model,
-                "-c",
-                f'model_reasoning_effort="{args.effort}"',
-                "-c",
-                f'service_tier="{args.service_tier}"',
-                "-o",
-                str(tmp_out),
-            ]
-            if args.mode == "uncommitted":
-                cmd.append("--uncommitted")
-            elif args.mode == "base":
-                cmd.extend(["--base", args.target])
-            elif args.mode == "commit":
-                cmd.extend(["--commit", args.target])
-
-            proc = subprocess.run(
-                cmd,
-                cwd=str(workdir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=_effective_timeout(args.timeout),
-                check=False,
-            )
-            exit_code = proc.returncode
-            raw_stdout = proc.stdout
-            raw_stderr = proc.stderr
-            file_msg = tmp_out.read_text(encoding="utf-8", errors="ignore").strip() if tmp_out.exists() else ""
-            review_text = file_msg or proc.stdout.strip()
-            if proc.returncode != 0 and proc.stderr.strip():
-                errors.append(proc.stderr.strip())
-        finally:
-            try:
-                tmp_out.unlink()
-            except OSError:
-                pass
-
-    # Fallback / custom prompt review via read-only `codex exec`
-    if (not used_native_review) or (used_native_review and exit_code == 2):
-        used_native_review = False
-        scope_desc = {
-            "uncommitted": "uncommitted working tree changes (`git status` and `git diff`, plus untracked files)",
-            "base": f"changes relative to base branch `{args.target}` (`git diff {args.target}...HEAD`)",
-            "commit": f"commit `{args.target}` (`git show {args.target}`)",
-            "prompt-only": "the project files in the workspace",
-        }[args.mode]
-        custom_part = f"\nAdditional review focus:\n{args.prompt.strip()}\n" if args.prompt else ""
-        review_prompt = (
-            f"Perform a strict senior code review of {scope_desc} in `{workdir}`.\n"
-            f"Focus on: correctness, edge cases, security, concurrency/error handling, API contract mismatches, "
-            f"and missing tests.\n{custom_part}\n"
-            f"Format your findings clearly by severity: Critical / Major / Minor / Verdict."
-        )
-        cmd = [
-            codex_bin,
-            "exec",
-            "--ignore-user-config",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{args.effort}"',
-            "-c",
-            f'service_tier="{args.service_tier}"',
-            "-s",
-            "read-only",
-            "--ephemeral",
-            "--json",
-            *_git_flag(workdir),
-            "-",
-        ]
-        proc = subprocess.run(
-            cmd,
-            cwd=str(workdir),
-            env=env,
-            input=review_prompt,
-            capture_output=True,
-            text=True,
-            timeout=_effective_timeout(args.timeout),
-            check=False,
-        )
-        exit_code = proc.returncode
-        raw_stdout = proc.stdout
-        raw_stderr = proc.stderr
-        parsed = _parse_codex_jsonl(proc.stdout)
-        thread_id = parsed["thread_id"]
-        usage = parsed["usage"]
-        review_text = parsed["agent_message"]
-        errors = parsed["errors"]
-        if proc.returncode != 0 and proc.stderr.strip():
-            errors.append(proc.stderr.strip())
-
-    if exit_code == 0:
-        _record_codex_quota_state(workdir, False, "codex_review_succeeded", args.neon_model)
-    else:
-        quota_reason = _detect_codex_quota_error(raw_stdout, raw_stderr, errors, simulate=False)
-        if quota_reason is not None:
-            return fallback(quota_reason, quota_exhausted=True)
-
-    report_md = "\n".join(
-        [
-            "# Codex Cross-Model Code Review",
-            "",
-            f"- **Timestamp**: {now_iso()}",
-            f"- **Workdir**: `{workdir}`",
-            f"- **Mode**: `{args.mode}`" + (f" (`{args.target}`)" if args.target else ""),
-            f"- **Runner**: `{'codex exec review' if used_native_review else 'codex exec -s read-only'}`",
-            f"- **Codex Binary**: `{codex_bin}` ({codex_ver})",
-            f"- **Model**: `{model}` | **Effort**: `{args.effort}` | **Service Tier**: `{args.service_tier}`",
-            f"- **Proxy**: `{active_proxy or 'inherited'}`",
-            f"- **Exit Code**: `{exit_code}`",
-            "",
-            "## Review Findings",
-            review_text or "(no review output produced)",
-            *(["", "## Errors", "```text", "\n".join(errors), "```"] if errors else []),
-            "",
-        ]
+    if args.mode == "uncommitted":
+        files.extend(name for name in _review_git(workdir, "ls-files", "--others", "--exclude-standard",
+                                                "-z", "--", ".").split("\0")
+                     if name and ".ccg" not in Path(name).parts)
+        files = list(dict.fromkeys(files))
+    scope = {
+        "prompt-only": "the project files",
+        "uncommitted": ("the staged changes (`git diff --cached`) and untracked files"
+                        if unborn else "the staged and unstaged changes, including untracked files"),
+        "base": f"the changes relative to `{args.target}`",
+        "commit": f"commit `{args.target}`",
+    }[args.mode]
+    prompt = (
+        f"Review {scope} in `{workdir}`. Check correctness, edge cases, concurrency, "
+        "API contracts and missing tests. Report Critical, Major and Minor findings with file:line references. "
+        "End with Verdict: APPROVE or Verdict: REQUEST_CHANGES."
     )
-    review_path.write_text(report_md, encoding="utf-8")
-    latest_path.write_text(report_md, encoding="utf-8")
+    if args.prompt:
+        prompt += "\n\nAdditional review focus\n" + args.prompt
+    plan = ccg_dir / "plan.md"
+    if plan.is_file():
+        prompt += "\n\n## Workflow plan\n" + plan.read_text(encoding="utf-8", errors="replace")[:12000]
+    prompt = run.scoped_prompt(prompt)
 
-    if exit_code == 0:
-        dec_exit, btw_notes = _handle_cli_btw_and_decision(
-            info=info,
-            workdir=workdir,
-            ccg_dir=ccg_dir,
-            source="codex-review",
-            task_id=f"review_{args.mode}",
-            text=review_text,
-            report_path=latest_path,
-            thread_id=thread_id,
+    def fallback(reason, **details):
+        return _emit_neon_review_fallback(
+            run, workdir, ccg_dir, args.mode, args.target, prompt, args.neon_model, run.info, reason,
+            files=files, **details,
         )
-        if dec_exit is not None:
-            return dec_exit
-    else:
-        btw_notes = []
 
-    out = {
-        **info,
-        "exit_code": exit_code,
-        "mode": args.mode,
-        "runner": "codex exec review" if used_native_review else "codex exec -s read-only",
-        "thread_id": thread_id,
-        "usage": usage,
-        "review_path": str(review_path),
-        "latest_path": str(latest_path),
-        "errors": errors,
-        "btw_notes": btw_notes,
-        "review": review_text,
+    binary, early = _prepare_codex(run, fallback)
+    if early is not None:
+        return early
+    env, proxy = build_codex_env()
+    env["CCG_HARNESS"] = "codex"
+    codex_bin, codex_ver = binary
+    use_native = (args.mode != "prompt-only" and not args.prompt and not run.scope
+                  and not plan.exists() and not (ccg_dir / "decisions.md").exists() and not unborn)
+    run.begin()
+    runner = "codex exec review" if use_native else "codex exec -s read-only"
+    try:
+        if use_native:
+            with tempfile.TemporaryDirectory(prefix="ccg-review-", dir=ccg_dir / "reviews") as temporary:
+                output = Path(temporary) / "review.md"
+                target = ["--uncommitted"] if args.mode == "uncommitted" else [f"--{args.mode}", args.target]
+                cmd = [codex_bin, "exec", "review", *_codex_options(args), "-o", str(output), *target]
+                proc, timed_out = _capture_model(cmd, workdir, env, args.timeout)
+                body = output.read_text(encoding="utf-8", errors="replace").strip() if output.is_file() else ""
+            parsed = _parse_codex_jsonl(proc.stdout)
+            parsed.update(completed=proc.returncode == 0, agent_message=body or parsed["agent_message"] or (
+                proc.stdout.strip() if not proc.stdout.lstrip().startswith(("{", "[")) else ""))
+        else:
+            cmd = [codex_bin, "exec", *_codex_options(args), "-s", "read-only", "--json", *_git_flag(workdir), "-"]
+            effective = _inject_ccg_protocol_and_decisions(prompt, ccg_dir, False, run.info["harness"])
+            proc, timed_out = _capture_model(cmd, workdir, env, args.timeout, effective)
+            parsed = _parse_codex_jsonl(proc.stdout)
+    except OSError:
+        return fallback("binary_missing")
+    run.started = True
+    code, status, reason, quota, diagnostics = _codex_outcome(run, proc, timed_out, parsed)
+    text, thread = parsed["agent_message"], parsed["thread_id"]
+    verdict = _review_verdict(text)
+    if code == 0 and verdict == "unknown":
+        code, status, reason = 1, "incomplete", "unknown_review_verdict"
+    latest = ccg_dir / "reviews" / "latest.md"
+    path = ccg_dir / "reviews" / f"codex_review_{now_slug()}-{run.attempt_id}.md"
+    report = _model_report(
+        "Codex Cross-Model Code Review", run, code, proc, f"## Review Findings\n\n{text}", diagnostics,
+        Mode=args.mode, Runner=runner, Model=args.model, Effort=args.effort,
+        **{"Codex Binary": f"{codex_bin} ({codex_ver})", "Thread ID": thread, "Proxy": proxy or "inherited"},
+    )
+    path = run.report(path, report)
+    if quota:
+        return fallback("quota_exhausted", diagnostic=quota, child=proc.returncode, thread=thread, report=path)
+    return run.finish(
+        code, child=proc.returncode, status=status, reason=reason, text=text, report=path, thread=thread,
+        action="CHECK_MODEL_OR_EFFORT" if reason == "invalid_model_or_effort" else None,
+        quota="ok" if code in (0, EXIT_NEEDS_USER_DECISION) else None,
+        promote=(latest, report, True) if code == 0 else None, updated_latest=False,
+        thread_id=thread, mode=args.mode, runner=runner, usage=parsed["usage"], errors=parsed["errors"],
+        review_path=str(path), latest_path=str(latest), review=text, verdict=verdict,
+        files_in_scope=files, review_passed=code == 0 and verdict == "approve",
+    )
+
+
+def _gemini_process(run, prompt):
+    args, workdir = run.args, run.workdir
+    env, proxy = build_codex_env()
+    env = _load_gemini_api_env(env)
+    if not env.get("GEMINI_API_KEY"):
+        raise RunnerError(3, "gemini_api_key_missing", engine="gemini-api-cli", ok=False)
+    try:
+        binary, version = find_gemini_api_binary(env, workdir)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise RunnerError(1, "binary_missing", engine="gemini-api-cli", ok=False) from None
+    cmd = [binary, "generate", "--stdin", "-m", args.model, "--stream=false", "-o", "json"]
+    if args.command == "gemini-exec":
+        if args.system:
+            cmd.extend(["--system", args.system])
+        if args.resume_interaction:
+            cmd.extend(["--previous-interaction-id", args.resume_interaction])
+        for item in args.input or []:
+            cmd.extend(["-i", item])
+    saved = run.begin()
+    if saved.get("stale_workflow"):
+        raise RunnerError(1, "stale_workflow", **_state_result(saved))
+    if not _external_gemini_allowed(workdir, review=args.command == "gemini-review"):
+        return None, {}, "", 1, "blocked", "external_gemini_not_authorized", {
+            "error": "external_gemini_not_authorized", "engine": "gemini-api-cli",
+        }
+    try:
+        proc, timed_out = _capture_model(cmd, workdir, env, args.timeout, prompt)
+    except OSError:
+        return None, {}, "", 1, "failed", "binary_missing", {}
+    run.started = True
+    payload = _extract_first_json_object(proc.stdout) or {}
+    text = _extract_gemini_api_text(payload).strip()
+    completed = payload.get("status") == "completed"
+    failed = payload.get("status") in ("failed", "cancelled") or bool(payload.get("error"))
+    code, status, reason = _model_outcome(proc.returncode, text, completed=completed, failed=failed, timed_out=timed_out)
+    diagnostic = "\n".join([str(payload.get("error") or ""), proc.stderr])
+    diagnosis, _ = _diagnostic_outcome(code, diagnostic, timed_out)
+    model = payload.get("model")
+    run.info["reported_model"] = model if isinstance(model, str) else None
+    return proc, payload, text, code, status, diagnosis or reason, {
+        "engine": "gemini-api-cli", "gemini_api_version": version, "active_proxy": proxy, "model": args.model,
+        "interaction_id": payload.get("id"), "interaction_status": payload.get("status"),
+        "usage": payload.get("usage"), "stderr": proc.stderr.strip() if code else "",
     }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return exit_code
-
-
-def _gemini_denied() -> int:
-    print(json.dumps({"ok": False, "engine": "gemini-api-cli", "error": "external_gemini_not_authorized"}))
-    return 1
 
 
 def cmd_gemini_exec(args: argparse.Namespace) -> int:
-    """Run a read-only offload task via official gemini-api CLI (auto-fallback for gemini-web)."""
-    workdir = resolve_workdir(args.workdir)
-    if not _external_gemini_allowed(workdir, review=False):
-        return _gemini_denied()
-    ccg_dir = ensure_ccg_dir(workdir)
-    tasks_dir = ccg_dir / "tasks"
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-
-    task_id = sanitize_id(args.task_id)
-    if args.prompt_file:
-        raw_prompt = Path(args.prompt_file).read_text(encoding="utf-8")
-    else:
-        raw_prompt = args.prompt
-
-    env, active_proxy = build_codex_env()
-    env = _load_gemini_api_env(env)
-    if not env.get("GEMINI_API_KEY"):
-        out = {
-            "ok": False,
-            "engine": "gemini-api-cli",
-            "task_id": task_id,
-            "error": f"GEMINI_API_KEY not set in environment or {GEMINI_API_ENV_FILE}",
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 3
-
-    gemini_bin, gemini_ver = find_gemini_api_binary(env, workdir)
-    is_resume = bool(args.resume_interaction)
-    effective_prompt = raw_prompt
-    if not is_resume:
-        dec_md = ccg_dir / "decisions.md"
-        if dec_md.exists():
-            dec_text = dec_md.read_text(encoding="utf-8", errors="ignore").strip()
-            if dec_text:
-                if len(dec_text) > 8000:
-                    dec_text = "...(earlier entries truncated)...\n" + dec_text[-8000:]
-                effective_prompt = (
-                    f"{raw_prompt.rstrip()}\n\n---\n\n"
-                    f"## Confirmed User Decisions & BTW Constraints (MUST FOLLOW)\n{dec_text}\n"
-                )
-
-    model = args.model or DEFAULT_GEMINI_API_MODEL
-    cmd = [
-        gemini_bin,
-        "generate",
-        "--stdin",
-        "-m",
-        model,
-        "--stream=false",
-        "-o",
-        "json",
-    ]
-    if args.system:
-        cmd.extend(["--system", args.system])
-    if args.resume_interaction:
-        cmd.extend(["--previous-interaction-id", args.resume_interaction])
-    for inp in args.input or []:
-        cmd.extend(["-i", inp])
-
-    proc = subprocess.run(
-        cmd,
-        cwd=str(workdir),
-        env=env,
-        input=effective_prompt,
-        capture_output=True,
-        text=True,
-        timeout=_effective_timeout(args.timeout),
-        check=False,
+    run = _TaskRun(args)
+    if not _external_gemini_allowed(run.workdir, review=False):
+        raise RunnerError(1, "external_gemini_not_authorized", ok=False, engine="gemini-api-cli")
+    ccg_dir = ensure_ccg_dir(run.workdir)
+    prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    if not prompt or not prompt.strip():
+        raise RunnerError(2, "empty_prompt")
+    prompt = _inject_ccg_protocol_and_decisions(
+        run.scoped_prompt(prompt), ccg_dir, bool(args.resume_interaction), run.info["harness"],
     )
-
-    payload = _extract_first_json_object(proc.stdout) or {}
-    reply_text = _extract_gemini_api_text(payload)
-    ok = proc.returncode == 0 and payload.get("status") == "completed" and bool(reply_text)
-
-    report_path = tasks_dir / f"{task_id}_gemini_report.md"
-    if reply_text:
-        report_path.write_text(reply_text + "\n", encoding="utf-8")
-
-    out = {
-        **_harness_info(args, workdir),
-        "ok": ok,
-        "engine": "gemini-api-cli",
-        "gemini_api_version": gemini_ver,
-        "active_proxy": active_proxy,
-        "task_id": task_id,
-        "model": model,
-        "interaction_id": payload.get("id"),
-        "status": payload.get("status"),
-        "exit_code": proc.returncode,
-        "report_path": str(report_path) if reply_text else None,
-        "usage": payload.get("usage"),
-        "reply_preview": reply_text[:600],
-        "stderr": proc.stderr.strip() if not ok else "",
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if ok else (proc.returncode or 1)
-
+    proc, payload, text, code, status, reason, fields = _gemini_process(run, prompt)
+    if proc is None:
+        return run.finish(code, status=status, reason=reason, ok=False, **fields)
+    path = ccg_dir / "tasks" / f"{run.safe_id}_gemini_report.md"
+    report = _model_report(
+        f"Gemini Task Report: `{args.task_id}`", run, code, proc,
+        f"## Prompt\n\n{_markdown_code(prompt)}\n\n## Agent Response\n\n{text}",
+        proc.stderr, Model=args.model, **{"Interaction ID": payload.get("id")},
+    )
+    path = run.report(path, report)
+    return run.finish(
+        code, status=status, reason=reason, child=proc.returncode, text=text, report=path,
+        action="CHECK_MODEL_OR_EFFORT" if reason == "invalid_model_or_effort" else None,
+        interaction=payload.get("id") or args.resume_interaction, report_path=str(path),
+        ok=code == 0, reply_preview=text[:600], **fields,
+    )
 
 _SENSITIVE_UNTRACKED_NAMES = (
     ".env", ".env.*", "*.env", ".envrc", "auth.json", "*credential*", "*secret*", "*token*",
@@ -6774,30 +6674,26 @@ def _sensitive_untracked_path(relative: Path) -> bool:
     return False
 
 
-def _untracked_review_diff(workdir: Path, remaining: int) -> tuple[str, bool, list[dict[str, str]]]:
+def _untracked_review_diff(workdir: Path, remaining: int) -> tuple[str, bool, list[dict[str, str]], list[str]]:
     """Append bounded UTF-8 previews without following untracked symlinks."""
-    files = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=workdir, capture_output=True, timeout=30, check=False,
-    )
-    if files.returncode:
-        return "", False, []
-
+    names = _review_git(workdir, "ls-files", "--others", "--exclude-standard", "-z", "--", ".")
     sections = []
     skipped = []
+    reviewed = []
     truncated = False
     file_limit = 16 * 1024
     scan_limit = 1024 * 1024
-    for raw_name in files.stdout.split(b"\0"):
+    for raw_name in names.split("\0"):
         if not raw_name:
             continue
-        relative = Path(os.fsdecode(raw_name))
+        relative = Path(raw_name)
+        raw_name = raw_name.encode("utf-8")
         if ".ccg" in relative.parts:
             continue
         # A filename may itself contain a key. Redact it even in the local report.
         safe_name, redactions = _UNTRACKED_CREDENTIAL.subn(b"[redacted]", raw_name)
         name = safe_name.decode("utf-8", errors="backslashreplace")
-        if relative.is_absolute() or ".." in relative.parts or re.search(rb"[\x00-\x1f\x7f]", raw_name):
+        if relative.is_absolute() or ".." in relative.parts or "\ufffd" in name or re.search(rb"[\x00-\x1f\x7f]", raw_name):
             skipped.append({"path": name, "reason": "unsafe_path"})
             continue
         if redactions or _sensitive_untracked_path(relative):
@@ -6844,70 +6740,38 @@ def _untracked_review_diff(workdir: Path, remaining: int) -> tuple[str, bool, li
             continue
         if len(section) > remaining:
             truncated = True
+        if section.startswith("\n+++ untracked: ") and remaining > section.index("\n", 1) + 1:
+            reviewed.append(name)
         sections.append(section[:remaining])
         remaining -= len(section)
-    return "".join(sections), truncated, skipped
-
+    return "".join(sections), truncated, skipped, reviewed
 
 def cmd_gemini_review(args: argparse.Namespace) -> int:
     """Run an independent cross-model diff review via official gemini-api CLI."""
-    workdir = resolve_workdir(args.workdir)
+    run = _TaskRun(args, task_id=f"gemini_review_{args.mode}")
+    workdir = run.workdir
+    if args.mode == "base" and not args.target:
+        raise RunnerError(2, "review_target_required")
     if not _external_gemini_allowed(workdir, review=True):
-        return _gemini_denied()
+        raise RunnerError(1, "external_gemini_not_authorized", ok=False, engine="gemini-api-cli")
+    # An uncommitted review can still return a checklist outside Git.
+    in_git = args.mode != "uncommitted" or get_git_dir(workdir) is not None
+    diff_args, files, _ = _review_scope(workdir, args.mode, args.target) if in_git else ([], [], False)
     ccg_dir = ensure_ccg_dir(workdir)
     reviews_dir = ccg_dir / "reviews"
-    reviews_dir.mkdir(parents=True, exist_ok=True)
-
-    env, active_proxy = build_codex_env()
-    env = _load_gemini_api_env(env)
-    if not env.get("GEMINI_API_KEY"):
-        out = {
-            "ok": False,
-            "engine": "gemini-api-cli",
-            "error": f"GEMINI_API_KEY not set in environment or {GEMINI_API_ENV_FILE}",
-        }
-        print(json.dumps(out, ensure_ascii=False, indent=2))
-        return 3
-
-    gemini_bin, gemini_ver = find_gemini_api_binary(env, workdir)
-
-    if args.mode == "staged":
-        diff_cmd = ["git", "diff", "--cached"]
-    elif args.mode == "base":
-        target = args.target or "HEAD~1"
-        diff_cmd = ["git", "diff", f"{target}...HEAD"]
-    else:
-        diff_cmd = ["git", "diff", "HEAD"]
-
-    diff_proc = subprocess.run(
-        diff_cmd,
-        cwd=str(workdir),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    diff_text = diff_proc.stdout or ""
-    if not diff_text.strip() and args.mode == "uncommitted":
-        diff_proc = subprocess.run(
-            ["git", "diff"],
-            cwd=str(workdir),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        diff_text = diff_proc.stdout or ""
-
+    diff_text = _review_git(workdir, *diff_args, "--", ".") if in_git else ""
     truncated = False
     max_diff_chars = 100000
-    skipped = []
-    if args.mode == "uncommitted":
-        untracked, truncated, skipped = _untracked_review_diff(workdir, max_diff_chars - len(diff_text))
+    skipped, untracked_files = [], []
+    if args.mode == "uncommitted" and in_git:
+        untracked, truncated, skipped, untracked_files = _untracked_review_diff(workdir, max_diff_chars - len(diff_text))
         diff_text += untracked
     if len(diff_text) > max_diff_chars or (truncated and len(diff_text) == max_diff_chars):
         marker = "\n\n... [diff truncated at 100,000 chars] ...\n"
-        diff_text = diff_text[:max_diff_chars - len(marker)] + marker
+        visible = diff_text[:max_diff_chars - len(marker)]
+        files = files[:len(re.findall(r"(?m)^diff --git .+\n", visible))]
+        untracked_files = [name for name in untracked_files if f"\n+++ untracked: {name}\n" in visible]
+        diff_text = visible + marker
         truncated = True
 
     sections = [
@@ -6936,71 +6800,36 @@ def cmd_gemini_review(args: argparse.Namespace) -> int:
     else:
         sections.append("## Git Diff\n（当前无未提交代码差异，请仅结合计划与评审重点给出检查清单。）")
 
-    review_prompt = "\n\n---\n\n".join(sections) + "\n"
-    model = args.model or DEFAULT_GEMINI_API_REVIEW_MODEL
-    cmd = [
-        gemini_bin,
-        "generate",
-        "--stdin",
-        "-m",
-        model,
-        "--stream=false",
-        "-o",
-        "json",
-    ]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(workdir),
-        env=env,
-        input=review_prompt,
-        capture_output=True,
-        text=True,
-        timeout=_effective_timeout(args.timeout),
-        check=False,
+    review_prompt = run.scoped_prompt("\n\n---\n\n".join(sections) + "\n")
+    proc, payload, review_text, code, status, reason, fields = _gemini_process(run, review_prompt)
+    if proc is None:
+        return run.finish(code, status=status, reason=reason, ok=False, files_reviewed=[], **fields)
+    verdict = _review_verdict(review_text)
+    if code == 0 and verdict == "unknown":
+        code, status, reason = 1, "incomplete", "unknown_review_verdict"
+    body = f"## Review Findings\n\n{review_text}"
+    if skipped:
+        body += f"\n\n## 已跳过的未跟踪文件（{len(skipped)} 个）\n\n"
+        body += "Gemini 未评审以下文件的内容，请在本地逐一检查。\n\n"
+        for entry in skipped:
+            label = json.dumps(entry["path"], ensure_ascii=False).replace("`", r"\u0060")
+            body += f"- `{label}`（`{entry['reason']}`）\n"
+    report = _model_report(
+        "Gemini Cross-Model Code Review", run, code, proc, body, proc.stderr,
+        Mode=args.mode, Model=args.model, **{"Interaction ID": payload.get("id")},
     )
-    payload = _extract_first_json_object(proc.stdout) or {}
-    review_text = _extract_gemini_api_text(payload)
-    ok = proc.returncode == 0 and payload.get("status") == "completed" and bool(review_text)
-
-    gemini_review_path = reviews_dir / "gemini_api_latest.md"
-    latest_path = reviews_dir / "latest.md"
-    update_latest = bool(review_text and (args.as_primary or not latest_path.exists()))
-    if review_text:
-        report = review_text + "\n"
-        if skipped:
-            report += f"\n## 已跳过的未跟踪文件（{len(skipped)} 个）\n\n"
-            report += "Gemini 未评审以下文件的内容，请在本地逐一检查。\n\n"
-            for entry in skipped:
-                label = json.dumps(entry["path"], ensure_ascii=False).replace("`", r"\u0060")
-                report += f"- `{label}`（`{entry['reason']}`）\n"
-        gemini_review_path.write_text(report, encoding="utf-8")
-        if update_latest:
-            latest_path.write_text(report, encoding="utf-8")
-
-    out = {
-        **_harness_info(args, workdir),
-        "ok": ok,
-        "engine": "gemini-api-cli",
-        "gemini_api_version": gemini_ver,
-        "active_proxy": active_proxy,
-        "mode": args.mode,
-        "model": model,
-        "diff_chars": len(diff_text),
-        "diff_truncated": truncated,
-        "skipped_untracked_files": skipped,
-        "skipped_untracked_count": len(skipped),
-        "interaction_id": payload.get("id"),
-        "status": payload.get("status"),
-        "exit_code": proc.returncode,
-        "review_path": str(gemini_review_path) if review_text else None,
-        "updated_latest": update_latest,
-        "usage": payload.get("usage"),
-        "review_preview": review_text[:600],
-        "stderr": proc.stderr.strip() if not ok else "",
-    }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
-    return 0 if ok else (proc.returncode or 1)
-
+    path = run.report(reviews_dir / f"gemini_review_{now_slug()}-{run.attempt_id}.md", report)
+    latest = reviews_dir / "latest.md"
+    return run.finish(
+        code, status=status, reason=reason, child=proc.returncode, report=path, text=review_text,
+        action="CHECK_MODEL_OR_EFFORT" if reason == "invalid_model_or_effort" else None,
+        interaction=payload.get("id"), promote=(latest, report, args.as_primary) if code == 0 else None,
+        review_alias=reviews_dir / "gemini_api_latest.md", ok=code == 0, mode=args.mode, verdict=verdict, review_passed=code == 0 and verdict == "approve",
+        diff_chars=len(diff_text), diff_truncated=truncated, files_reviewed=[*files, *untracked_files],
+        skipped_untracked_files=skipped, skipped_untracked_count=len(skipped),
+        review_path=str(path), latest_path=str(latest), updated_latest=False,
+        review_preview=review_text[:600], **fields,
+    )
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -7037,7 +6866,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.set_defaults(func=cmd_route)
 
     p_init = sub.add_parser("init", help="Initialize .ccg/workflow_state.json and .ccg/plan.md.")
-    p_init.add_argument("--goal", required=True)
+    goals = p_init.add_mutually_exclusive_group()
+    goals.add_argument("--goal")
+    goals.add_argument("--goal-file")
+    p_init.add_argument("--role-policy", choices=("required", "optional"), default="optional")
     p_init.add_argument("--lead-model", default=None)
     p_init.add_argument("--workdir", default=None)
     p_init.add_argument("--force", action="store_true")
@@ -7046,6 +6878,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chk = sub.add_parser("checkpoint", help="Update workflow phase, status, subtasks, or notes.")
     p_chk.add_argument("--workdir", default=None)
+    p_chk.add_argument("--promote-review")
     p_chk.add_argument("--phase", choices=VALID_PHASES, default=None)
     p_chk.add_argument("--status", choices=VALID_STATUSES, default=None)
     p_chk.add_argument("--lead-model", default=None)
@@ -7072,6 +6905,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Record user decisions (from grill-me / ask_question) or mid-run BTW constraints into .ccg/decisions.md.",
     )
     p_dec.add_argument("--workdir", default=None)
+    p_dec.add_argument("--decision-id")
+    p_dec.add_argument("--confirm-recommended", action="store_true")
+    roles = p_dec.add_mutually_exclusive_group()
+    roles.add_argument("--roles-file")
+    roles.add_argument("--roles-json")
     p_dec.add_argument("--external-gemini", choices=EXTERNAL_GEMINI_POLICIES,
                        help="设置当前工作流允许外部 Gemini 执行的任务范围。")
     ans_grp = p_dec.add_mutually_exclusive_group()
@@ -7104,8 +6942,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("plan", "acceptEdits", "bypassPermissions", "default", "dontAsk", "auto"),
         default=None,
     )
-    p_cexec.add_argument("--model", default=DEFAULT_CLAUDE_CLI_MODEL, help="Claude CLI model alias or full name.")
-    p_cexec.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default="high")
+    p_cexec.add_argument("--model")
+    p_cexec.add_argument("--role")
+    p_cexec.add_argument("--effort")
     p_cexec.add_argument("--resume-session", default=None)
     p_cexec.add_argument("--ephemeral", action="store_true")
     p_cexec.add_argument("--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600; 0 = unlimited).")
@@ -7147,9 +6986,9 @@ def build_parser() -> argparse.ArgumentParser:
     prompt_grp.add_argument("--prompt-file")
     p_exec.add_argument("--workdir", default=None)
     p_exec.add_argument("--sandbox", choices=("read-only", "workspace-write"), default="workspace-write")
-    codex_model = detect_default_codex_model()
-    p_exec.add_argument("--model", default=codex_model)
-    p_exec.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default="xhigh")
+    p_exec.add_argument("--model")
+    p_exec.add_argument("--role")
+    p_exec.add_argument("--effort")
     p_exec.add_argument("--service-tier", choices=("default", "fast"), default="fast")
     p_exec.add_argument("--resume-session", default=None)
     p_exec.add_argument("--ephemeral", action="store_true")
@@ -7168,8 +7007,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_rev.add_argument("--target", default=None, help="Branch for --mode base or SHA for --mode commit.")
     p_rev.add_argument("--prompt", default=None)
-    p_rev.add_argument("--model", default=codex_model)
-    p_rev.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max", "ultra"), default="ultra")
+    p_rev.add_argument("--model")
+    p_rev.add_argument("--role")
+    p_rev.add_argument("--effort")
     p_rev.add_argument("--service-tier", choices=("default", "fast"), default="fast")
     p_rev.add_argument("--timeout", type=int, default=3600, help="Timeout in seconds (default: 3600; 0 = unlimited).")
     p_rev.add_argument("--neon-model", default=DEFAULT_NEON_MODEL)
@@ -7186,7 +7026,8 @@ def build_parser() -> argparse.ArgumentParser:
     gprompt_grp.add_argument("--prompt")
     gprompt_grp.add_argument("--prompt-file")
     p_gexec.add_argument("--workdir", default=None)
-    p_gexec.add_argument("--model", default=DEFAULT_GEMINI_API_MODEL)
+    p_gexec.add_argument("--model")
+    p_gexec.add_argument("--role")
     p_gexec.add_argument("-i", "--input", action="append", help="Repeatable local file/image/PDF/URL input.")
     p_gexec.add_argument("--system", default=None)
     p_gexec.add_argument("--resume-interaction", default=None, help="Previous interaction ID for multi-turn continuation.")
@@ -7201,7 +7042,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_grev.add_argument("--mode", choices=("uncommitted", "staged", "base"), default="uncommitted")
     p_grev.add_argument("--target", default=None, help="Base branch/ref for --mode base.")
     p_grev.add_argument("--prompt", default=None, help="Optional extra review focus.")
-    p_grev.add_argument("--model", default=DEFAULT_GEMINI_API_REVIEW_MODEL)
+    p_grev.add_argument("--model")
+    p_grev.add_argument("--role")
     p_grev.add_argument("--as-primary", action="store_true", help="Also overwrite .ccg/reviews/latest.md.")
     p_grev.add_argument("--timeout", type=int, default=300)
     p_grev.set_defaults(func=cmd_gemini_review)
@@ -7230,19 +7072,32 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
     if getattr(args, "isolate_claude", False) and args.claude_policy in ("off", "redact"):
-        print(json.dumps({"exit_code": EXIT_CN_POLICY_GEMINI_ONLY, "claude_isolation_blocked": True,
-                          "reason": "conflicting_claude_policy", "action": "CORRECT_ARGUMENTS_AND_RETRY"}))
-        return EXIT_CN_POLICY_GEMINI_ONLY
+        return _emit(_result(EXIT_CN_POLICY_GEMINI_ONLY, claude_isolation_blocked=True,
+                             reason="conflicting_claude_policy", action="CORRECT_ARGUMENTS_AND_RETRY"),
+                     EXIT_CN_POLICY_GEMINI_ONLY)
     try:
         return args.func(args)
+    except RunnerError as exc:
+        details = {**getattr(args, "role_result", {}), **exc.details}
+        action = details.pop("action", None)
+        return _emit(_result(exc.code, reason=exc.reason, action=action,
+                             **{"error": exc.reason, **details}), exc.code)
     except RedactionError as exc:
-        print(json.dumps({"exit_code": EXIT_REDACTION_FAILED, "reason": exc.reason,
-                          "action": exc.action, **exc.details}, ensure_ascii=False))
-        return EXIT_REDACTION_FAILED
+        return _emit(_result(EXIT_REDACTION_FAILED, reason=exc.reason, action=exc.action,
+                             **getattr(args, "role_result", {}), **exc.details), EXIT_REDACTION_FAILED)
     except Exception as exc:
+        # Shared role validation errors can also come from decide.
+        if hasattr(exc, "to_dict") and hasattr(exc, "exit_code"):
+            details = exc.to_dict()
+            details.pop("exit_code", None)
+            return _emit(_result(exc.exit_code, **details), exc.exit_code)
         print(f"ccg_runner error: {exc}", file=sys.stderr)
+        if args.command in ("codex-exec", "codex-review", "claude-exec", "gemini-exec", "gemini-review"):
+            return _emit(_result(1, status="failed", reason="runner_error"), 1)
         return 1
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

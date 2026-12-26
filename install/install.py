@@ -15,10 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MANIFEST = ".ccg-install.json"
 SKILL = Path("skills/ccg")
 RUNNER = SKILL / "scripts/ccg_runner.py"
+SHARED_MODULES = (SKILL / "scripts/ccg_state.py", SKILL / "scripts/ccg_roles.py")
 BEGIN = "<!-- BEGIN ccg-workflow (managed by install.py) -->"
 END = "<!-- END ccg-workflow -->"
 OWNER = b"<!-- ccg-owner:"
@@ -92,7 +93,8 @@ def parse_args(argv):
     parser.add_argument("--mode", choices=("copy", "symlink"), default="copy")
     parser.add_argument("--dry-run", action="store_true", help="plan without writing files")
     parser.add_argument("--force", action="store_true", help="允许替换未托管的目标或冲突文件")
-    parser.add_argument("--no-backup", action="store_true", help="skip the backup with --force")
+    parser.add_argument("--no-backup", action="store_true",
+                        help="skip the unmanaged-conflict backup with --force")
     parser.add_argument("--yes", "-y", action="store_true", help="accept noninteractive defaults")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -138,7 +140,7 @@ def plugin_warnings(dest):
         if dest.harness == "codex":
             config = dest.root / "config.toml"
             if config.is_file() and not is_link(config):
-                text = config.read_text(encoding="utf-8-sig")
+                text = config.read_text(encoding="utf-8-sig", errors="replace")
                 markets = re.findall(r'(?m)^\s*\[\s*plugins\s*\.\s*"ccg-workflow@([^"\r\n]+)"\s*\]', text)
                 if any(name != "ccg-workflow" for name in markets):
                     return ["Another marketplace provides ccg-workflow in config.toml."]
@@ -166,7 +168,7 @@ def digest(path):
 def required_files(harness, *, legacy=False):
     names = {"SKILL.md"}
     if not legacy:
-        names.add(RUNNER.relative_to(SKILL).as_posix())
+        names.update(path.relative_to(SKILL).as_posix() for path in (RUNNER, *SHARED_MODULES))
     if harness == "antigravity":
         return {"plugin.json"} | {(SKILL / name).as_posix() for name in names}
     return names
@@ -177,7 +179,7 @@ def plugin_version():
         path = checked_path(SOURCE, name)
         if not path.is_file() or is_link(path):
             raise ValueError(f"Missing or invalid required file: {path}")
-    plugin = json.loads((SOURCE / "plugin.json").read_text(encoding="utf-8-sig"))
+    plugin = json.loads((SOURCE / "plugin.json").read_text(encoding="utf-8-sig", errors="replace"))
     if not isinstance(plugin, dict) or not isinstance(plugin.get("version"), str):
         raise ValueError("Missing plugin.json version")
     return plugin["version"]
@@ -252,7 +254,7 @@ def read_manifest(dest, *, upgrading=False):
         raise ValueError("Refusing to follow a linked manifest")
     if not path.exists():
         return None
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if (not isinstance(data, dict) or data.get("harness") != dest.harness
             or data.get("mode") not in ("copy", "symlink")
             or not isinstance(data.get("source"), str)
@@ -260,13 +262,15 @@ def read_manifest(dest, *, upgrading=False):
         raise ValueError("Invalid installation manifest or wrong harness")
     names = set()
     for item in data["files"]:
-        if (not isinstance(item, dict) or not isinstance(item.get("sha256"), str)
-                or not re.fullmatch("[0-9a-f]{64}", item["sha256"])):
+        if not isinstance(item, dict):
+            raise ValueError("Invalid file entry in installation manifest")
+        sha256 = item.get("sha256")
+        if "sha256" in item and (not isinstance(sha256, str) or not re.fullmatch("[0-9a-f]{64}", sha256)):
             raise ValueError("Invalid file entry in installation manifest")
         # Upgrades inspect parents against the incoming paths before any writes.
         checked_path(dest.target, item.get("path"), check_parents=not upgrading)
         names.add(item["path"])
-    # Older installations without a runner can still be upgraded or removed.
+    # Older installations may predate the runner or the shared modules.
     required = required_files(dest.harness, legacy=True)
     if not required <= names or len(names) != len(data["files"]):
         raise ValueError("Missing or duplicate files in installation manifest")
@@ -369,32 +373,148 @@ def plan_rules(dest, result, *, uninstall=False, force=False):
     return updated if original != updated else None
 
 
-def write_rules(dest, data):
+class InstallTransaction:
+    """Keep original entries on their own filesystem until the operation commits."""
+
+    def __init__(self, parent, result):
+        self.result = result
+        self.workspaces = []
+        self.undo = []
+        self.workspace = self.new_workspace(parent)
+
+    def __enter__(self):
+        return self
+
+    def new_workspace(self, parent):
+        workspace = Path(tempfile.mkdtemp(prefix=".ccg-install-", dir=parent))
+        self.workspaces.append(workspace)
+        return workspace
+
+    def mkdir(self, path):
+        if not path.is_dir():
+            self.mkdir(path.parent)
+            path.mkdir()
+            self.undo.append((path, None))
+
+    def save(self, path, *, saved=None, workspace=None):
+        if is_link(path) or path.exists():
+            if saved is None:
+                saved = (workspace or self.workspace) / f"original-{len(self.undo)}"
+            self.undo.append((saved, path))
+            path.rename(saved)
+
+    def place(self, staged, path):
+        self.mkdir(path.parent)
+        self.undo.append((path, staged))
+        staged.replace(path)
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is not None:
+            failures = []
+            for path, original in reversed(self.undo):
+                try:
+                    if original is None:
+                        path.rmdir()
+                    elif is_link(path) or path.exists():
+                        path.rename(original)
+                except Exception as error:
+                    failures.append(str(error))
+            if failures:
+                self.result["rollback"] = "failed"
+                self.result["warnings"].extend(f"Rollback failed: {error}" for error in failures)
+                self.result["warnings"].extend(f"Recovery files retained in {path}" for path in self.workspaces)
+                return
+            if self.undo:
+                self.result["rollback"] = "restored"
+                self.result["warnings"].append("Rollback restored the previous installation.")
+            else:
+                self.result["rollback"] = "not_needed"
+                self.result["warnings"].append("Installation files were unchanged before rollback.")
+        for path in reversed(self.workspaces):
+            try:
+                shutil.rmtree(path)
+            except OSError as error:
+                self.result["warnings"].append(f"Could not clean up {path}: {error}")
+
+
+def write_rules(dest, data, transaction):
     if data is None:
         return
     path = dest.rules
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-        replacement = Path(temp) / path.name
-        replacement.write_bytes(data)
-        if path.exists():
-            shutil.copymode(path, replacement)
-        replacement.replace(path)
+    parent = next(parent for parent in path.parents if parent.is_dir())
+    workspace = transaction.new_workspace(parent)
+    replacement = workspace / path.name
+    replacement.write_bytes(data)
+    if path.exists():
+        shutil.copymode(path, replacement)
+    transaction.save(path, workspace=workspace)
+    transaction.place(replacement, path)
 
 
-def remove_files(target, entries):
-    """Unlink only listed leaves, then prune just their empty parent directories."""
+def remove_files(target, entries, transaction):
+    """Save listed leaves, then save just their empty parent directories."""
     directories = set()
     for item in entries:
         path = checked_path(target, item["path"])
-        path.unlink(missing_ok=True)
+        transaction.save(path)
         for parent in path.parents:
             if parent == target:
                 break
             directories.add(parent)
-    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+    for directory in sorted(directories, key=lambda p: (-len(p.parts), p)):
         if directory.is_dir() and not any(directory.iterdir()):
-            directory.rmdir()
+            transaction.save(directory)
+
+
+def managed_link(dest, path, name, manifest):
+    base = Path(manifest["source"])
+    if dest.harness != "antigravity" and name != "LICENSE":
+        base /= SKILL
+    # stage_files creates absolute symlinks. Check the destination before
+    # hashing or copying so an arbitrary replacement link is never followed.
+    if manifest["mode"] != "symlink" or not path.is_symlink():
+        return False
+    try:
+        return path.resolve() == base / name
+    except (OSError, RuntimeError):
+        return False
+
+
+def backup_local_edits(dest, manifest, result, workspace, blocked=()):
+    if manifest is None:
+        return
+    target = dest.target
+    staged_backup = workspace / "edited"
+    saved_names = []
+    for entry in sorted(manifest["files"], key=lambda item: item["path"]):
+        name = entry["path"]
+        path = target / name
+        parent = blocking_parent(target, path)
+        if parent in blocked:
+            continue  # The obstruction itself is handled as a force conflict.
+        if parent:
+            raise ValueError(f"{target} 中的父目录 {parent} 不安全。")
+        linked = is_link(path)
+        if not linked and not path.exists():
+            continue
+        if (linked and not path.is_symlink()) or (not linked and not path.is_file()):
+            raise ValueError(f"Cannot back up managed file with an unexpected type: {path}")
+        regular = (not linked or managed_link(dest, path, name, manifest)) and path.is_file()
+        if regular and digest(path) == entry.get("sha256"):
+            continue
+        # A legacy entry without a hash has no baseline. Preserve its contents.
+        staged_backup.mkdir(mode=0o700, exist_ok=True)
+        saved = staged_backup / name
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, saved, follow_symlinks=regular)
+        saved_names.append(name)
+    if saved_names:
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        backup = target.with_name(f"{target.name}.edits-{timestamp}")
+        if is_link(backup) or backup.exists():
+            raise ValueError(f"Backup already exists: {backup}")
+        staged_backup.rename(backup)
+        result["backed_up_files"] = [{"path": name, "backup_path": str(backup / name)} for name in saved_names]
 
 
 def stage_files(stage, sources, result):
@@ -426,16 +546,6 @@ def stage_files(stage, sources, result):
 def file_records(sources, stage=None):
     return [{"path": name, "sha256": digest(stage / name if stage else path)}
             for name, path in sources.items()]
-
-
-def swap_entry(staged, target, saved):
-    """Keep the original entry recoverable until the swap succeeds."""
-    target.rename(saved)
-    try:
-        staged.rename(target)
-    except OSError:
-        saved.rename(target)
-        raise
 
 
 def install(args, dest, result, previous):
@@ -479,16 +589,17 @@ def install(args, dest, result, previous):
         parent = blocking_parent(target, target / item["path"])
         if parent and parent not in blocked:
             raise ValueError(f"{target} 中的父目录 {parent} 不安全。")
+    backup = None
     if (unmanaged or conflicts) and not args.no_backup:
         backup = target.with_name(target.name + datetime.now().strftime(".bak-%Y%m%d-%H%M%S"))
         if backup.exists() or is_link(backup):
             raise ValueError(f"Backup already exists: {backup}")
-        result["backup"] = str(backup)
 
     rules = plan_rules(dest, result, force=args.force) if args.write_rules else None
     if result["status"] == "conflict":
         return 3
     if args.dry_run:
+        result["backup"] = str(backup) if backup else None
         result["files"] = file_records(sources)
         result["status"] = "planned"
         return 0
@@ -496,8 +607,9 @@ def install(args, dest, result, previous):
     if not args.target:
         dest.root.mkdir(parents=True, exist_ok=True)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-        stage = Path(temp) / "payload"
+    with InstallTransaction(target.parent, result) as transaction:
+        workspace = transaction.workspace
+        stage = workspace / "payload"
         stage.mkdir()
         stage_files(stage, sources, result)
         result["files"] = file_records(sources, stage)
@@ -511,32 +623,32 @@ def install(args, dest, result, previous):
             "files": result["files"],
             "managed_blocks": result["managed_blocks"],
         }
-        (stage / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        if unmanaged and not merge:
-            saved = Path(result["backup"]) if result["backup"] else Path(temp) / "original"
-            swap_entry(stage, target, saved)
-        elif not merge:
-            stage.rename(target)
+        (stage / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n",
+                                      encoding="utf-8", errors="replace")
+        backup_local_edits(dest, previous, result, workspace, blocked)
+        if not merge:
+            transaction.save(target, saved=backup)
+            transaction.place(stage, target)
         else:
-            # Retain unrelated files on updates. Replacing individual leaves
-            # also avoids following old symlinks on a switch back to copy.
-            if result["backup"]:
-                backup = Path(temp) / "backup"
-                shutil.copytree(target, backup, symlinks=True)
-                backup.rename(result["backup"])
-            # Move the obstruction itself, never the contents of a linked directory.
-            for index, name in enumerate(sorted(blocked)):
-                (target / name).rename(Path(temp) / f"parent-{index}")
-            remove_files(target, obsolete)
-            for index, name in enumerate([*sources, MANIFEST]):
-                path = target / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if name in conflicts and (is_link(path) or path.is_dir()):
-                    # A file cannot directly replace a directory or a Windows directory link.
-                    swap_entry(stage / name, path, Path(temp) / f"conflict-{index}")
-                else:
-                    (stage / name).replace(path)
-    write_rules(dest, rules)
+            if backup:
+                full_backup = workspace / "backup"
+                shutil.copytree(target, full_backup, symlinks=True)
+                full_backup.rename(backup)
+                result["backup"] = str(backup)
+            # Snapshot original entries before publishing any staged file.
+            # Move obstructions themselves, without traversing directory links.
+            for name in sorted(blocked):
+                transaction.save(target / name)
+            remove_files(target, obsolete, transaction)
+            names = [*sources, MANIFEST]
+            for name in names:
+                path = target / name if name == MANIFEST else checked_path(target, name)
+                transaction.save(path)
+            for name in names:
+                transaction.place(stage / name, target / name)
+        write_rules(dest, rules, transaction)
+    if backup:
+        result["backup"] = str(backup)
     result["status"] = "installed"
     return 0
 
@@ -557,14 +669,8 @@ def verify(dest, manifest, result):
     for item in manifest["files"]:
         name = item["path"]
         path = checked_path(dest.target, name)
-        if is_link(path):
-            base = Path(manifest["source"])
-            if dest.harness != "antigravity" and name != "LICENSE":
-                base /= SKILL
-            if manifest["mode"] != "symlink" or path.resolve() != (base / name).resolve():
-                failed.append(name)
-                continue
-        if not path.is_file() or digest(path) != item["sha256"]:
+        if ((is_link(path) and not managed_link(dest, path, name, manifest))
+                or not path.is_file() or digest(path) != item.get("sha256")):
             failed.append(name)
     if manifest["managed_blocks"]:
         path = dest.rules
@@ -615,11 +721,13 @@ def run(args, dest, result):
     if args.action == "uninstall":
         rules = plan_rules(dest, result, uninstall=True)
         if not args.dry_run:
-            write_rules(dest, rules)
-            remove_files(target, previous["files"])
-            (target / MANIFEST).unlink()
-            if not any(target.iterdir()):
-                target.rmdir()
+            with InstallTransaction(target.parent, result) as transaction:
+                backup_local_edits(dest, previous, result, transaction.workspace)
+                write_rules(dest, rules, transaction)
+                remove_files(target, previous["files"], transaction)
+                transaction.save(target / MANIFEST)
+                if not any(target.iterdir()):
+                    transaction.save(target)
         result["status"] = "planned" if args.dry_run else "uninstalled"
     else:
         result["status"] = "installed"
@@ -633,28 +741,36 @@ def main(argv=None):
     for dest in destinations:
         result = {
             "harness": dest.harness, "target": str(dest.target), "mode": args.mode,
-            "status": "error", "files": [], "backup": None, "managed_blocks": [],
+            "status": "error", "files": [], "backup": None, "backed_up_files": [],
+            "rollback": None, "managed_blocks": [],
             "rules_snippet_path": str(dest.snippet) if dest.snippet else None,
             "warnings": [],
         }
         try:
             outcome = run(args, dest, result)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        except Exception as exc:
             result["warnings"].append(str(exc))
             outcome = 4 if args.action == "verify" else 1
             if outcome == 4:
                 result["status"] = "verify-failed"
         code = max(code, outcome)
         results.append(result)
+    output = {"action": args.action, "dry_run": args.dry_run, "results": results}
+    no_harnesses = "No existing harness configuration found. Select a harness or use --harness all."
+    if not results and args.action == "verify":
+        output.update(status="no_targets", message=no_harnesses)
+        code = 4
     if args.json:
-        print(json.dumps({"action": args.action, "dry_run": args.dry_run, "results": results}))
+        print(json.dumps(output))
     else:
         if not results:
-            print("No existing harness configuration found. Select a harness or use --harness all.")
+            print(no_harnesses)
         for result in results:
             print(f"{result['harness']}: {result['status']} {result['target']} ({result['mode']})")
             if result["backup"]:
                 print("Backup:", result["backup"])
+            for item in result["backed_up_files"]:
+                print(f"Backed up {item['path']} to {item['backup_path']}")
             if result["rules_snippet_path"]:
                 print("Rules snippet:", result["rules_snippet_path"])
             for warning in result["warnings"]:
