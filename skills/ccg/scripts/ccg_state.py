@@ -87,6 +87,25 @@ def state_lock(workdir: Path, timeout: float = 30.0) -> Iterator[None]:
                 fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _is_windows_sharing_error(exc: OSError) -> bool:
+    return os.name == "nt" and (
+        isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+    )
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    delay = 0.005
+    for attempt in range(20):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _is_windows_sharing_error(exc) or attempt == 19:
+                raise
+            time.sleep(delay)
+            delay = min(0.05, delay * 1.5)
+
+
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = None
@@ -99,7 +118,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         tmp_path = None
     finally:
         if tmp_path is not None:
@@ -115,10 +134,20 @@ def atomic_write_json(path: Path, data: Any) -> None:
 
 
 def _read_object(path: Path) -> dict | None:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
+    delay = 0.005
+    raw = None
+    for attempt in range(10):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if not _is_windows_sharing_error(exc) or attempt == 9:
+                raise
+            time.sleep(delay)
+            delay = min(0.05, delay * 1.5)
+    value = json.loads(raw or "")
     if not isinstance(value, dict):
         raise ValueError(f"Expected a JSON object in {path.name}")
     return value
