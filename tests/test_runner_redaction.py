@@ -344,7 +344,7 @@ class RedactionTests(RunnerCase):
         self.assertIn(str(self.home / "bin"), child_env.get("PATH", ""))
         self.assertEqual(child_env.get("USER"), "sampleuser")
         self.assertEqual(child_env.get("HTTPS_PROXY"), "http://proxy.example.org:8080")
-        self.assertEqual(child_env.get("http_proxy"), "http://proxy.example.org:8080")
+        self.assertEqual(child_env.get("HTTP_PROXY" if os.name == "nt" else "http_proxy"), "http://proxy.example.org:8080")
         self.assertEqual(child_env.get("CCG_HARNESS"), "claude-code")
         self.assertIn("CCG_CLAUDE_BIN", child_env)
         self.assertIn("CLAUDE_STREAM_IDLE_TIMEOUT_MS", child_env)
